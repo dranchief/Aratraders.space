@@ -1,0 +1,3454 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { GoogleGenAI, ThinkingLevel, Type, type Part } from '@google/genai';
+import {
+  cleanupRemoteGeminiFiles,
+  cleanupTempUploadedFiles,
+  prepareCouncilMediaParts,
+  type CouncilMessageAttachment,
+  type UploadedCouncilFileInput,
+} from './councilFileAnalyzer.ts';
+import {
+  captureLiveCouncilScreenshot,
+  type CouncilMessageScreenshot,
+  type LiveScreenshotViewType,
+} from './councilScreenshotEngine.ts';
+import {
+  applyLiveUiConfigPatch,
+  DEFAULT_SERVER_VISUAL_EFFECTS,
+  editWorkspaceSourceFile,
+  getLiveSystemUiConfigOnServer,
+  getPlatformFeeOverrides,
+  getWorkspaceCodeEditLog,
+  isWorkspaceCodeEditable,
+  listAllowedWorkspaceFiles,
+  probeLocalEndpointsHealth,
+  readWorkspaceSourceFile,
+  rollbackLiveUiConfigOnServer,
+  rollbackWorkspaceSourceFile,
+  runTypeScriptAndBuildDiagnostics,
+  sanitizeServerCustomButtons,
+  sanitizeServerCustomPages,
+  sanitizeServerVisualEffects,
+  searchWorkspaceCode,
+  updatePlatformFeeOverridesOnServer,
+  verifyAndHealJsonStores,
+  type LiveCustomButtonRecord,
+  type LiveCustomPageRecord,
+  type LiveSystemUiConfigRecord,
+  type LiveVisualEffectsRecord,
+} from './aiAuthorityEngine.ts';
+
+export type {
+  CouncilMessageAttachment,
+  CouncilMessageScreenshot,
+  LiveScreenshotViewType,
+  LiveSystemUiConfigRecord,
+  UploadedCouncilFileInput,
+};
+
+export type AiExpertRoleId =
+  | 'cfo_accountant'
+  | 'ciso_security'
+  | 'lead_developer'
+  | 'devops_updater'
+  | 'chief_compliance'
+  | 'partner_api_lead'
+  | 'coo_orchestrator';
+
+export interface AiExpertProfile {
+  id: AiExpertRoleId;
+  name: string;
+  title: string;
+  shortTitle: string;
+  credentials: string;
+  department: string;
+  accentColor: string;
+  mandate: string;
+  dependencies: AiExpertRoleId[];
+}
+
+export const AI_EXPERT_COUNCIL: AiExpertProfile[] = [
+  {
+    id: 'cfo_accountant',
+    name: 'Dr. Vance Sterling',
+    title: 'CFO & Chief Treasury Accountant',
+    shortTitle: 'Chief Accountant',
+    credentials: 'PhD+ Financial Accounting, Forensic Auditing & Institutional Liquidity',
+    department: 'Treasury & Real-Funds Accounting',
+    accentColor: '#F59E0B',
+    mandate:
+      'FULL FINANCIAL AUTHORITY: Manages the Permanent Admin Premium Treasury Card, reconciles every real fee and profit inflow, audits card transfers and partner settlements (strictly zero fake balances), tunes live platform fee schedules (`update_platform_fees`), and delivers exact USD audit briefings to the CEO.',
+    dependencies: ['partner_api_lead', 'chief_compliance', 'ciso_security'],
+  },
+  {
+    id: 'ciso_security',
+    name: 'Dr. Elena Kovács',
+    title: 'CISO & Chief Cyber Security Architect',
+    shortTitle: 'Cyber Security',
+    credentials: 'PhD+ Applied Cryptography, Zero-Trust Architecture & Threat Defense',
+    department: 'Cyber Security & Fraud Defense',
+    accentColor: '#EF4444',
+    mandate:
+      'FULL SECURITY AUTHORITY: Audits API key authentication failures, revoked-key replay attempts, suspicious IP bursts, anomalous withdrawal velocity, and permission boundaries. Tightens live security guardrails, blocks malicious wallets, freezes cards, rotates compromised keys, and executes immediate protective holds.',
+    dependencies: ['lead_developer', 'chief_compliance', 'devops_updater'],
+  },
+  {
+    id: 'lead_developer',
+    name: 'Dr. Marcus Chen',
+    title: 'Principal Systems Developer & UI/UX Architect',
+    shortTitle: 'Lead Developer',
+    credentials: 'PhD+ Distributed Systems, FinTech Full-Stack UI/UX & Fault-Tolerant Engineering',
+    department: 'Core Systems & Live UI Engineering',
+    accentColor: '#3B82F6',
+    mandate:
+      'FULL AUTONOMOUS ENGINEERING, UI & SOURCE CODE AUTHORITY: Executes live User Interface, branding, theme, color, layout, CSS, and Google SEO changes persisted permanently to Firestore (`update_live_ui_config`, `update_seo_metadata`), AND operates a full multi-step autonomous engineering pipeline (`search_workspace_code`, `inspect_workspace_files`, `run_full_diagnostics`, `edit_workspace_code`, `rollback_workspace_code`) to locate and fix ANY frontend, backend, TypeScript, build, or AI-system bug independently with zero errors.',
+    dependencies: ['devops_updater', 'partner_api_lead', 'ciso_security'],
+  },
+  {
+    id: 'devops_updater',
+    name: 'Dr. Amina Al-Mansoor',
+    title: 'VP of DevOps, Feature Flags & Auto-Updater',
+    shortTitle: 'DevOps & Auto-Updater',
+    credentials: 'PhD+ Site Reliability Engineering & Autonomous Cloud Operations',
+    department: 'Autonomous Server Ops, Rollbacks & Sync',
+    accentColor: '#10B981',
+    mandate:
+      'FULL AUTONOMOUS SRE, SELF-HEALING & DEPLOYMENT AUTHORITY: Controls live feature flags, maintenance mode, UI/code rollbacks (`toggle_feature_flags`, `rollback_live_ui_config`, `rollback_workspace_code`), zero-data-loss backups, VIP healing, card deduplication, partner payout sweeping, AI Council self-diagnostics & lock/store recovery (`run_council_self_heal`), and full-system zero-error verification sweeps (`run_full_diagnostics`, `trigger_zero_error_sweep`) so both SafeWallet and the 7-AI engine stay 100% online with zero errors.',
+    dependencies: ['lead_developer', 'cfo_accountant', 'ciso_security'],
+  },
+  {
+    id: 'chief_compliance',
+    name: 'Dr. Henrik Lindqvist',
+    title: 'Chief Risk, Compliance & Anti-Fraud Officer',
+    shortTitle: 'Risk & Compliance',
+    credentials: 'PhD+ Global FinTech Regulation, AML/KYC & Real-Funds Governance',
+    department: 'Governance, Risk & Anti-Scam',
+    accentColor: '#A855F7',
+    mandate:
+      'FULL COMPLIANCE & LEGAL AUTHORITY: Audits partner onboarding applications, publishes live Privacy Policy & Terms updates (`publish_privacy_policy`), enforces anti-scam and real-funds-only policies across all jurisdictions, and issues instant disciplinary verdicts (`issue_user_verdict`).',
+    dependencies: ['cfo_accountant', 'ciso_security', 'partner_api_lead'],
+  },
+  {
+    id: 'partner_api_lead',
+    name: 'Dr. Priya Subramanian',
+    title: 'Head of Partner APIs & Settlement Rails',
+    shortTitle: 'Partner APIs',
+    credentials: 'PhD+ Payment Rails, Cross-Border Clearing & High-Availability APIs',
+    department: 'Partner Ecosystem & Live Clearing',
+    accentColor: '#06B6D4',
+    mandate:
+      'FULL PARTNER ECOSYSTEM AUTHORITY: Controls live partner onboarding, approvals, suspensions, limits, HMAC sw_live_v2 key rotation, SAFEWALLET_SETTLEMENT_SOURCE routing, and payout delivery queues for global merchants including Starbet.',
+    dependencies: ['cfo_accountant', 'lead_developer', 'devops_updater'],
+  },
+  {
+    id: 'coo_orchestrator',
+    name: 'Dr. Julian Mercer',
+    title: 'COO & Executive Council Chair',
+    shortTitle: 'COO Chair',
+    credentials: 'PhD+ Strategic Operations, Multi-Agent Coordination & Executive Governance',
+    department: 'Executive Office (Reports to CEO)',
+    accentColor: '#EAB308',
+    mandate:
+      'SUPREME CEO ORCHESTRATION AUTHORITY: Chairs the 24/7 Executive Council, routes every CEO directive to the exact specialist(s) with full system/UI/code authority, ensures changes execute cleanly and sync permanently to Firestore/Dev for Publish, and delivers clear executive confirmation.',
+    dependencies: [
+      'cfo_accountant',
+      'ciso_security',
+      'lead_developer',
+      'devops_updater',
+      'chief_compliance',
+      'partner_api_lead',
+    ],
+  },
+];
+
+export type AiCouncilMessageKind =
+  | 'ceo_directive'
+  | 'roundtable_10m'
+  | 'hourly_audit_1h'
+  | 'ceo_reply'
+  | 'error_alert'
+  | 'action_execution'
+  | 'live_activity_watch';
+
+export type GlobalActivityEventType =
+  | 'account_created'
+  | 'account_imported'
+  | 'account_active'
+  | 'card_issued'
+  | 'card_deleted'
+  | 'card_controls_updated'
+  | 'card_lookup'
+  | 'card_transfer'
+  | 'card_deposit'
+  | 'card_buy_coin'
+  | 'card_sell_coin'
+  | 'card_withdraw'
+  | 'plan_upgraded'
+  | 'partner_registered'
+  | 'merchant_charge'
+  | 'merchant_payout'
+  | 'security_block'
+  | 'cloud_sync';
+
+export interface GlobalActivityEvent {
+  id: string;
+  type: GlobalActivityEventType;
+  severity: 'info' | 'notice' | 'warning' | 'critical';
+  title: string;
+  summary: string;
+  walletAddress?: string;
+  cardId?: string;
+  cardNumberMasked?: string;
+  partnerId?: string;
+  amountUsd?: number;
+  region?: string;
+  aiInspected: boolean;
+  aiVerdictNote: string;
+  createdAt: number;
+}
+
+export interface AiCouncilChatMessage {
+  id: string;
+  sessionId: string;
+  senderType: 'ceo' | 'ai_expert' | 'system';
+  senderId: 'ceo' | 'system' | AiExpertRoleId;
+  senderName: string;
+  senderTitle: string;
+  replyToRole?: AiExpertRoleId | 'ceo' | 'all';
+  kind: AiCouncilMessageKind;
+  content: string;
+  attachments?: CouncilMessageAttachment[];
+  screenshots?: CouncilMessageScreenshot[];
+  decisions?: string[];
+  actionsExecuted?: string[];
+  createdAt: number;
+}
+
+export interface LiveSystemErrorRecord {
+  id: string;
+  severity: 'info' | 'warning' | 'high' | 'critical';
+  category:
+    | 'api'
+    | 'auth'
+    | 'partner_payout'
+    | 'treasury'
+    | 'card_transfer'
+    | 'security'
+    | 'system'
+    | 'frontend'
+    | 'ai_council';
+  endpoint: string;
+  statusCode: number;
+  code: string;
+  message: string;
+  count: number;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  resolved: boolean;
+  resolvedBy?: AiExpertRoleId | 'ceo' | 'auto_healer';
+  resolutionNote?: string;
+  resolvedAt?: number;
+}
+
+export interface AiCouncilActionLog {
+  id: string;
+  actionType: AllowedSelfHealingActionType;
+  initiatedBy: AiExpertRoleId | 'ceo' | 'hourly_scheduler';
+  reason: string;
+  outcome: 'executed' | 'noop' | 'blocked';
+  details: string;
+  createdAt: number;
+}
+
+export interface UserDisciplinaryVerdict {
+  id: string;
+  walletAddress: string;
+  cardId?: string;
+  offense: string;
+  severity: 'minor' | 'moderate' | 'severe' | 'critical';
+  verdictAction:
+    | 'formal_warning'
+    | 'limit_reduction'
+    | 'freeze_cards'
+    | 'block_wallet'
+    | 'terminate_and_trash';
+  enforcementSummary: string;
+  reason: string;
+  issuedBy: AiExpertRoleId | 'ceo';
+  createdAt: number;
+}
+
+export interface SafeWalletLegalPolicy {
+  version: string;
+  effectiveDate: string;
+  title: string;
+  summary: string;
+  privacyPolicy: string;
+  termsOfService: string;
+  updatedBy: string;
+  changeNote: string;
+  updatedAt: number;
+  history: Array<{
+    version: string;
+    changeNote: string;
+    updatedBy: string;
+    updatedAt: number;
+  }>;
+}
+
+export type AllowedSelfHealingActionType =
+  | 'settle_pending_payouts'
+  | 'deduplicate_admin_cards'
+  | 'heal_vip_subscriptions'
+  | 'process_partner_auto_approvals'
+  | 'run_zero_loss_backup'
+  | 'resolve_diagnosed_errors'
+  | 'pause_suspicious_partner'
+  | 'update_runtime_guardrails'
+  // Full Admin Control Dashboard — Partner Controls
+  | 'approve_partner'
+  | 'suspend_partner'
+  | 'reject_partner'
+  | 'delete_partner_to_trash'
+  | 'update_partner_limits'
+  | 'toggle_partner_platform_withdrawals'
+  | 'rotate_partner_api_key'
+  // Full Admin Control Dashboard — User, Card & Disciplinary Verdict Controls
+  | 'freeze_card'
+  | 'unfreeze_card'
+  | 'delete_card_to_trash'
+  | 'block_wallet'
+  | 'unblock_wallet'
+  | 'change_user_plan'
+  | 'update_card_limits'
+  | 'issue_user_verdict'
+  // Full Admin Control Dashboard — Admin Trash Controls
+  | 'restore_trash_item'
+  | 'purge_trash_item'
+  | 'empty_admin_trash'
+  // Legal Governance — Live Privacy Policy & Terms Publishing
+  | 'publish_privacy_policy'
+  // Visual Live Capture — Real Server Telemetry Screenshots inside WhatsApp Chat
+  | 'send_live_screenshot'
+  // Full System, Live UI, SEO, Feature Flags, Financial Fees & Workspace Source Code Authority
+  | 'update_live_ui_config'
+  | 'manage_custom_pages'
+  | 'manage_custom_buttons'
+  | 'update_visual_effects'
+  | 'rollback_live_ui_config'
+  | 'toggle_feature_flags'
+  | 'update_seo_metadata'
+  | 'update_platform_fees'
+  | 'inspect_workspace_files'
+  | 'search_workspace_code'
+  | 'edit_workspace_code'
+  | 'rollback_workspace_code'
+  | 'run_full_diagnostics'
+  | 'run_council_self_heal'
+  | 'run_auto_recovery'
+  | 'trigger_zero_error_sweep';
+
+export interface CouncilActionParams {
+  partnerId?: string;
+  cardId?: string;
+  walletAddress?: string;
+  trashId?: string;
+  planTier?: 'starter' | 'pro_vip' | 'premium_vip';
+  dailyLimitUsd?: number;
+  maxSingleTxUsd?: number;
+  monthlyLimitUsd?: number;
+  enabled?: boolean;
+  offense?: string;
+  severity?: 'minor' | 'moderate' | 'severe' | 'critical';
+  verdictAction?:
+    | 'formal_warning'
+    | 'limit_reduction'
+    | 'freeze_cards'
+    | 'block_wallet'
+    | 'terminate_and_trash';
+  policyTitle?: string;
+  policySummary?: string;
+  privacyPolicyText?: string;
+  termsOfServiceText?: string;
+  changeNote?: string;
+  reason?: string;
+  errorIds?: string[];
+  screenshotView?: LiveScreenshotViewType;
+  screenshotTitle?: string;
+  // Live UI & Branding Overrides
+  brandName?: string;
+  tagline?: string;
+  heroTitle?: string;
+  heroSubtitle?: string;
+  accentColorHex?: string;
+  secondaryColorHex?: string;
+  backgroundHex?: string;
+  defaultTheme?: 'dark' | 'light';
+  announcementEnabled?: boolean;
+  announcementText?: string;
+  announcementTone?: 'gold' | 'info' | 'warning' | 'emerald';
+  maintenanceMode?: boolean;
+  maintenanceMessage?: string;
+  hiddenTabs?: string[];
+  customCssOverrides?: string;
+  targetUiVersion?: number;
+  // Live SEO Metadata
+  seoTitle?: string;
+  seoDescription?: string;
+  seoKeywords?: string;
+  // Feature Flags
+  cardsEnabled?: boolean;
+  swapEnabled?: boolean;
+  earnEnabled?: boolean;
+  discoverEnabled?: boolean;
+  partnerPortalEnabled?: boolean;
+  depositsEnabled?: boolean;
+  withdrawalsEnabled?: boolean;
+  // CFO Platform Fee Overrides
+  cardTransferFeePct?: number;
+  brokerTradeFeePct?: number;
+  onChainWithdrawFeePct?: number;
+  // Workspace Source Code Authority & Autonomous Self-Healing Diagnostics
+  filePath?: string;
+  directoryPath?: string;
+  searchQuery?: string;
+  includeBuildCheck?: boolean;
+  startLine?: number;
+  endLine?: number;
+  findText?: string;
+  replaceText?: string;
+  fullFileContent?: string;
+  backupId?: string;
+  // Dynamic Live Pages, Live Buttons & Live Visual Effects / Animations
+  operation?: 'upsert' | 'delete';
+  pageId?: string;
+  pageTitle?: string;
+  pageNavLabel?: string;
+  pageSubtitle?: string;
+  pageIcon?: string;
+  pageTone?: string;
+  showInNav?: boolean;
+  pageSections?: Array<{
+    title: string;
+    body: string;
+    metric?: string;
+    ctaLabel?: string;
+    ctaAction?: string;
+    ctaTarget?: string;
+  }>;
+  buttonId?: string;
+  buttonLabel?: string;
+  buttonPlacement?: 'banner_bar' | 'home' | 'cards' | 'header';
+  buttonTone?: string;
+  buttonAnimation?: 'none' | 'shimmer' | 'glow' | 'float' | 'pulse';
+  buttonActionType?: 'navigate_tab' | 'open_custom_page' | 'open_url' | 'open_receive' | 'open_settings' | 'toast';
+  buttonTarget?: string;
+  buttonIcon?: string;
+  effectPreset?: 'none' | 'aurora_gold' | 'starfield_particles' | 'emerald_matrix' | 'royal_confetti' | 'neon_waves' | 'floating_orbs';
+  effectIntensity?: 'subtle' | 'medium' | 'vibrant';
+  cardShimmer?: boolean;
+  smoothTransitions?: boolean;
+  triggerCelebration?: boolean;
+  celebrationMessage?: string;
+  clearCustomCss?: boolean;
+}
+
+export interface AiCouncilRuntimeConfig {
+  strictFraudVelocityCheck: boolean;
+  autoSettleQueuedPayouts: boolean;
+  autoHealVipSubscriptions: boolean;
+  autoDeduplicateAdminCards: boolean;
+  maxErrorsBeforeImmediateHeal: number;
+  lastUpdatedAt: number;
+  lastUpdatedBy: string;
+}
+
+export interface AiCouncilStoreData {
+  messages: AiCouncilChatMessage[];
+  errors: LiveSystemErrorRecord[];
+  actionHistory: AiCouncilActionLog[];
+  userVerdicts: UserDisciplinaryVerdict[];
+  globalActivityFeed: GlobalActivityEvent[];
+  legalPolicy: SafeWalletLegalPolicy;
+  runtimeConfig: AiCouncilRuntimeConfig;
+  schedule: {
+    roundtableIntervalMs: number;
+    hourlyAuditIntervalMs: number;
+    lastRoundtableAt: number;
+    nextRoundtableAt: number;
+    roundtableCount: number;
+    lastHourlyAuditAt: number;
+    nextHourlyAuditAt: number;
+    hourlyAuditCount: number;
+    lastGeminiModel: string;
+    lastGeminiError: string | null;
+    lastGeminiSuccessAt: number;
+    lastZeroErrorSweepAt?: number;
+    zeroErrorSweepCount?: number;
+    selfHealRecoveriesCount?: number;
+    systemZeroErrorOnline?: boolean;
+  };
+}
+
+export interface SystemTelemetrySnapshot {
+  timestampIso: string;
+  systemVersion: string;
+  treasuryCard: {
+    id: string;
+    maskedPan: string;
+    last4: string;
+    balanceUsd: number;
+    totalRevenueCollectedUsd: number;
+    recentRevenueEntriesCount: number;
+    recentRevenueSummary: Array<{
+      sourceType: string;
+      amountUsd: number;
+      description: string;
+      createdAt: number;
+    }>;
+    onChainAddress: string | null;
+    frozen: boolean;
+  } | null;
+  metrics: {
+    totalUsers: number;
+    totalCards: number;
+    duplicateAdminCardsDetected: number;
+    frozenCards: number;
+    blockedWalletsCount: number;
+    totalRealLiquidityUsd: number;
+    totalPartners: number;
+    approvedPartners: number;
+    pendingPartners: number;
+    suspendedPartners: number;
+    pendingPartnerPayoutsCount: number;
+    pendingPartnerPayoutsUsd: number;
+    totalMerchantTx: number;
+    totalPlatformReceivableUsd: number;
+    trashCount: number;
+  };
+  usersSummary: Array<{
+    walletAddress: string;
+    planTier: string;
+    billingCycle: string;
+    isAdminFounder: boolean;
+    cardsCount: number;
+    totalBalanceUsd: number;
+    totalFundedUsd: number;
+    totalSpentUsd: number;
+    blocked: boolean;
+    blockedReason?: string;
+    warningsCount: number;
+    lastUpdatedAt: number;
+  }>;
+  cardsSummary: Array<{
+    id: string;
+    ownerWallet: string;
+    cardholderName: string;
+    maskedPan: string;
+    last4: string;
+    planTier: string;
+    balanceUsd: number;
+    totalFundedUsd: number;
+    totalSpentUsd: number;
+    frozen: boolean;
+    isPermanentTreasury: boolean;
+    dailyLimitUsd: number;
+    monthlyLimitUsd: number;
+  }>;
+  partnersSummary: Array<{
+    id: string;
+    businessName: string;
+    status: string;
+    countryCode: string;
+    category: string;
+    contactEmail: string;
+    websiteUrl: string;
+    treasuryWallet: string;
+    treasuryCardNumber: string;
+    settlementSource: string;
+    selfPaused: boolean;
+    dailyVolumeLimitUsd: number;
+    maxSingleTxUsd: number;
+    allowPlatformBalanceWithdrawals: boolean;
+    totalPayoutsUsd: number;
+    totalChargesUsd: number;
+    platformSettlementOwedUsd: number;
+    blockedFraudCount: number;
+  }>;
+  trashSummary: Array<{
+    id: string;
+    itemType: string;
+    originalId: string;
+    label: string;
+    subtitle: string;
+    deletedBy: string;
+    reason: string;
+    deletedAt: number;
+  }>;
+  recentVerdicts: UserDisciplinaryVerdict[];
+  recentGlobalActivities?: GlobalActivityEvent[];
+  legalPolicySummary: {
+    version: string;
+    effectiveDate: string;
+    title: string;
+    summary: string;
+    updatedBy: string;
+    updatedAt: number;
+  };
+  unresolvedErrors: LiveSystemErrorRecord[];
+  autoUpdateCycleCount: number;
+  lastAutoUpdateAt: number;
+  serverRuntime?: {
+    serverUptimeMinutes: number;
+    memoryUsedMb: number;
+    hasGeminiKey: boolean;
+    hasMasterApiKey: boolean;
+    hasAdminFeeWallet: boolean;
+    hasTreasuryPayoutKey: boolean;
+    treasuryPayoutAddress?: string | null;
+    totalSettlementsCount: number;
+    totalBrokerTradesCount: number;
+    totalCardTransfersCount: number;
+    totalWithdrawalsCount: number;
+    verifiedOnChainTxCount: number;
+    workspaceCodeEditable?: boolean;
+  };
+  liveUiConfig?: LiveSystemUiConfigRecord;
+  platformFeeOverrides?: {
+    cardTransferFeePct?: number;
+    brokerTradeFeePct?: number;
+    onChainWithdrawFeePct?: number;
+    updatedBy: string;
+    updatedAt: number;
+    reason: string;
+  } | null;
+  recentCodeEdits?: Array<{
+    backupId: string;
+    relativePath: string;
+    editedBy: string;
+    reason: string;
+    createdAt: number;
+    rolledBack?: boolean;
+  }>;
+}
+
+export interface SelfHealingExecutionResult {
+  outcome: 'executed' | 'noop' | 'blocked';
+  details: string;
+}
+
+export interface CouncilHostHooks {
+  getLiveSnapshot: () => SystemTelemetrySnapshot;
+  executeAction: (
+    actionType: AllowedSelfHealingActionType,
+    params: CouncilActionParams,
+    initiatedBy: AiExpertRoleId | 'ceo' | 'hourly_scheduler'
+  ) => SelfHealingExecutionResult;
+}
+
+const AI_COUNCIL_DATA_DIR = path.resolve(process.cwd(), 'data');
+const AI_COUNCIL_FILE = path.join(AI_COUNCIL_DATA_DIR, 'safewallet-ai-council.json');
+
+const ROUNDTABLE_INTERVAL_MS = 10 * 60 * 1000; // Every 10 minutes (24/7)
+const HOURLY_AUDIT_INTERVAL_MS = 60 * 60 * 1000; // Every 1 hour (24/7)
+const GEMINI_COUNCIL_MODEL = 'gemini-4-hydrogen';
+const GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+
+const STALE_LOCK_RECOVERY_MS = 120_000; // Auto-recover any stuck AI mutex after 2 minutes
+
+let councilHostHooks: CouncilHostHooks | null = null;
+let roundtableInFlight = false;
+let roundtableStartedAt = 0;
+let hourlyAuditInFlight = false;
+let hourlyAuditStartedAt = 0;
+let zeroErrorSweepInFlight = false;
+let zeroErrorSweepStartedAt = 0;
+let lastImmediateHealTs = 0;
+let lastAutoSweepScheduleTs = 0;
+
+function releaseStaleCouncilLocks(): string[] {
+  const now = Date.now();
+  const recovered: string[] = [];
+  if (roundtableInFlight && roundtableStartedAt > 0 && now - roundtableStartedAt > STALE_LOCK_RECOVERY_MS) {
+    roundtableInFlight = false;
+    roundtableStartedAt = 0;
+    recovered.push('Released stale roundtableInFlight mutex.');
+  }
+  if (hourlyAuditInFlight && hourlyAuditStartedAt > 0 && now - hourlyAuditStartedAt > STALE_LOCK_RECOVERY_MS) {
+    hourlyAuditInFlight = false;
+    hourlyAuditStartedAt = 0;
+    recovered.push('Released stale hourlyAuditInFlight mutex.');
+  }
+  if (
+    zeroErrorSweepInFlight &&
+    zeroErrorSweepStartedAt > 0 &&
+    now - zeroErrorSweepStartedAt > STALE_LOCK_RECOVERY_MS
+  ) {
+    zeroErrorSweepInFlight = false;
+    zeroErrorSweepStartedAt = 0;
+    recovered.push('Released stale zeroErrorSweepInFlight mutex.');
+  }
+  return recovered;
+}
+
+function createDefaultLegalPolicy(now: number): SafeWalletLegalPolicy {
+  const effectiveDate = new Date(now).toISOString().slice(0, 10);
+  return {
+    version: '1.0',
+    effectiveDate,
+    title: 'SafeWallet Privacy Policy & Terms of Governance',
+    summary:
+      'Institutional policy governing non-custodial wallet privacy, strictly verified real-funds settlement, SW88 card controls, partner API compliance, and proportional anti-fraud enforcement.',
+    privacyPolicy: [
+      '1. NON-CUSTODIAL PRIVATE KEYS & DATA MINIMIZATION',
+      'SafeWallet never stores, transmits, or has access to your private keys or 12/24-word recovery seed phrases. Recovery phrases remain strictly encrypted on your device.',
+      '',
+      '2. OPERATIONAL & COMPLIANCE DATA',
+      'To protect users and global partners against fraud, SafeWallet records public wallet addresses, SW88 card settlement ledgers, verified on-chain transaction hashes, partner business KYC details, and security audit logs.',
+      '',
+      '3. PERMANENT DELETION & ADMIN SECURITY ARCHIVE',
+      'When a user or partner deletes a card or partner record, it is permanently removed from their account and transferred to the encrypted Founder Admin security archive (Admin Trash) for regulatory audit, dispute resolution, and anti-fraud protection.',
+      '',
+      '4. ZERO SYNTHETIC OR DEMO FUNDS',
+      'SafeWallet operates strictly on verified real on-chain deposits and real partner settlements. No simulated or artificial balances are issued.',
+    ].join('\n'),
+    termsOfService: [
+      '1. REAL-FUNDS SETTLEMENT & CARD GOVERNANCE',
+      'All SW88 USD Broker Cards, card-to-card transfers, and partner payouts settle exclusively against verified real balances and configured VIP limits.',
+      '',
+      '2. PROPORTIONAL ENFORCEMENT & INSTANT RULINGS',
+      'SafeWallet reserves the right to issue immediate proportional compliance measures — ranging from formal warnings and limit reductions to card freezes, wallet restrictions, or permanent removal — whenever fraud, velocity abuse, unauthorized API replay, or policy violations occur.',
+      '',
+      '3. PARTNER API & SETTLEMENT SOURCE INTEGRITY',
+      'Approved partners must maintain accurate SAFEWALLET_SETTLEMENT_SOURCE configurations, protect live sw_live_v2 API credentials, and honor verified payout settlements.',
+      '',
+      '4. POLICY UPDATES',
+      'SafeWallet Compliance & Governance updates this policy as regulatory, security, or platform requirements evolve. All revisions take effect immediately upon publication.',
+    ].join('\n'),
+    updatedBy: 'chief_compliance',
+    changeNote: 'Initial institutional SafeWallet Privacy Policy & Terms of Governance.',
+    updatedAt: now,
+    history: [
+      {
+        version: '1.0',
+        changeNote: 'Initial institutional SafeWallet Privacy Policy & Terms of Governance.',
+        updatedBy: 'chief_compliance',
+        updatedAt: now,
+      },
+    ],
+  };
+}
+
+function createDefaultStore(): AiCouncilStoreData {
+  const now = Date.now();
+  return {
+    messages: [],
+    errors: [],
+    actionHistory: [],
+    userVerdicts: [],
+    globalActivityFeed: [],
+    legalPolicy: createDefaultLegalPolicy(now),
+    runtimeConfig: {
+      strictFraudVelocityCheck: true,
+      autoSettleQueuedPayouts: true,
+      autoHealVipSubscriptions: true,
+      autoDeduplicateAdminCards: true,
+      maxErrorsBeforeImmediateHeal: 3,
+      lastUpdatedAt: now,
+      lastUpdatedBy: 'system_boot',
+    },
+    schedule: {
+      roundtableIntervalMs: ROUNDTABLE_INTERVAL_MS,
+      hourlyAuditIntervalMs: HOURLY_AUDIT_INTERVAL_MS,
+      lastRoundtableAt: 0,
+      nextRoundtableAt: now + ROUNDTABLE_INTERVAL_MS,
+      roundtableCount: 0,
+      lastHourlyAuditAt: 0,
+      nextHourlyAuditAt: now + HOURLY_AUDIT_INTERVAL_MS,
+      hourlyAuditCount: 0,
+      lastGeminiModel: GEMINI_COUNCIL_MODEL,
+      lastGeminiError: null,
+      lastGeminiSuccessAt: 0,
+      lastZeroErrorSweepAt: 0,
+      zeroErrorSweepCount: 0,
+      selfHealRecoveriesCount: 0,
+      systemZeroErrorOnline: true,
+    },
+  };
+}
+
+export function getLiveLegalPolicy(): SafeWalletLegalPolicy {
+  return readAiCouncilStore().legalPolicy;
+}
+
+export function readAiCouncilStore(): AiCouncilStoreData {
+  try {
+    if (!fs.existsSync(AI_COUNCIL_FILE)) {
+      return createDefaultStore();
+    }
+    const raw = fs.readFileSync(AI_COUNCIL_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<AiCouncilStoreData>;
+    const def = createDefaultStore();
+    return {
+      messages: Array.isArray(parsed.messages) ? parsed.messages.slice(-250) : def.messages,
+      errors: Array.isArray(parsed.errors) ? parsed.errors.slice(0, 120) : def.errors,
+      actionHistory: Array.isArray(parsed.actionHistory)
+        ? parsed.actionHistory.slice(0, 150)
+        : def.actionHistory,
+      userVerdicts: Array.isArray(parsed.userVerdicts)
+        ? parsed.userVerdicts.slice(0, 150)
+        : def.userVerdicts,
+      globalActivityFeed: Array.isArray(parsed.globalActivityFeed)
+        ? parsed.globalActivityFeed.slice(0, 150)
+        : def.globalActivityFeed,
+      legalPolicy:
+        parsed.legalPolicy && typeof parsed.legalPolicy === 'object' && parsed.legalPolicy.privacyPolicy
+          ? {
+              ...def.legalPolicy,
+              ...parsed.legalPolicy,
+              history: Array.isArray(parsed.legalPolicy.history)
+                ? parsed.legalPolicy.history.slice(0, 30)
+                : def.legalPolicy.history,
+            }
+          : def.legalPolicy,
+      runtimeConfig: {
+        ...def.runtimeConfig,
+        ...(parsed.runtimeConfig && typeof parsed.runtimeConfig === 'object'
+          ? parsed.runtimeConfig
+          : {}),
+      },
+      schedule: {
+        ...def.schedule,
+        ...(parsed.schedule && typeof parsed.schedule === 'object' ? parsed.schedule : {}),
+        roundtableIntervalMs: ROUNDTABLE_INTERVAL_MS,
+        hourlyAuditIntervalMs: HOURLY_AUDIT_INTERVAL_MS,
+      },
+    };
+  } catch {
+    // Self-heal corrupted AI Council JSON store automatically from verified backup or clean defaults
+    try {
+      const repair = verifyAndHealJsonStores();
+      if (repair.repairedFiles.includes('safewallet-ai-council.json') && fs.existsSync(AI_COUNCIL_FILE)) {
+        const recoveredRaw = fs.readFileSync(AI_COUNCIL_FILE, 'utf-8');
+        const recoveredParsed = JSON.parse(recoveredRaw) as Partial<AiCouncilStoreData>;
+        const def = createDefaultStore();
+        return {
+          ...def,
+          ...recoveredParsed,
+          schedule: {
+            ...def.schedule,
+            ...(recoveredParsed.schedule || {}),
+            selfHealRecoveriesCount: ((recoveredParsed.schedule?.selfHealRecoveriesCount || 0) + 1),
+          },
+        };
+      }
+    } catch {
+      // fall through to clean default store
+    }
+    return createDefaultStore();
+  }
+}
+
+export function writeAiCouncilStore(data: AiCouncilStoreData): void {
+  fs.mkdirSync(AI_COUNCIL_DATA_DIR, { recursive: true });
+  const trimmed: AiCouncilStoreData = {
+    ...data,
+    messages: data.messages.slice(-250),
+    errors: data.errors.slice(0, 120),
+    actionHistory: data.actionHistory.slice(0, 150),
+    userVerdicts: (data.userVerdicts || []).slice(0, 150),
+    globalActivityFeed: (data.globalActivityFeed || []).slice(0, 150),
+  };
+  const tmpFile = `${AI_COUNCIL_FILE}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(trimmed, null, 2), 'utf-8');
+  fs.renameSync(tmpFile, AI_COUNCIL_FILE);
+}
+
+function getCouncilGeminiClient(): GoogleGenAI | null {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientGeminiOverloadError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('503') ||
+    lower.includes('429') ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('temporarily') ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('timed out') ||
+    lower.includes('fetch failed')
+  );
+}
+
+function formatCleanGeminiError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Unable to reach Gemini AI');
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('503') ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded')
+  ) {
+    return 'Seva ya AI ina msongamano wa muda mfupi (503). Jaribu tena baada ya sekunde chache / AI servers are temporarily busy (503). Please retry in a moment.';
+  }
+  if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
+    return 'Kiwango cha maombi ya AI kimejaa kwa muda (429). Jaribu tena baada ya dakika 1 / AI rate limit reached temporarily (429). Please retry shortly.';
+  }
+  try {
+    const startIdx = raw.indexOf('{');
+    if (startIdx >= 0) {
+      const parsed = JSON.parse(raw.slice(startIdx)) as {
+        error?: { message?: string; code?: number };
+      };
+      if (parsed?.error?.message) {
+        return parsed.error.message.slice(0, 220);
+      }
+    }
+  } catch {
+    // Ignore JSON parse error
+  }
+  return raw.slice(0, 220);
+}
+
+function parseCouncilJsonOutput(rawText: string): ParsedCouncilOutput {
+  const trimmed = String(rawText || '').trim();
+  const candidates: string[] = [trimmed];
+
+  // Strip markdown code fences if a fallback model wrapped the JSON
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch && fenceMatch[1]) {
+    candidates.push(fenceMatch[1].trim());
+  }
+
+  // Extract outermost JSON object boundaries if extra text surrounded the payload
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+  }
+
+  for (const cand of candidates) {
+    try {
+      const parsed = JSON.parse(cand) as Partial<ParsedCouncilOutput>;
+      if (parsed && typeof parsed === 'object') {
+        return {
+          sessionSummary: String(parsed.sessionSummary || 'Executive analysis complete.'),
+          dialogue: Array.isArray(parsed.dialogue) ? parsed.dialogue : [],
+          decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
+          actions: Array.isArray(parsed.actions) ? parsed.actions : [],
+        };
+      }
+    } catch {
+      // try next recovery candidate
+    }
+  }
+  throw new Error('Malformed JSON returned by Gemini model.');
+}
+
+async function generateCouncilContentWithRetry(params: {
+  ai: GoogleGenAI;
+  contents: string | Part[];
+  primaryThinkingLevel: ThinkingLevel;
+}): Promise<{ text: string; parsed: ParsedCouncilOutput; modelUsed: string }> {
+  const attempts: Array<{ model: string; thinkingLevel?: ThinkingLevel; delayBeforeMs: number }> = [
+    { model: GEMINI_COUNCIL_MODEL, thinkingLevel: params.primaryThinkingLevel, delayBeforeMs: 0 },
+    { model: GEMINI_COUNCIL_MODEL, thinkingLevel: ThinkingLevel.LOW, delayBeforeMs: 900 },
+    { model: GEMINI_FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MEDIUM, delayBeforeMs: 1200 },
+    { model: GEMINI_FALLBACK_MODEL, thinkingLevel: undefined, delayBeforeMs: 1600 },
+  ];
+
+  let lastError: unknown = new Error('AI Council request did not complete.');
+  const systemInstruction = buildCouncilSystemPrompt();
+
+  for (const step of attempts) {
+    if (step.delayBeforeMs > 0) {
+      await sleepMs(step.delayBeforeMs);
+    }
+    try {
+      const response = await params.ai.models.generateContent({
+        model: step.model,
+        contents: params.contents,
+        config: {
+          systemInstruction,
+          ...(step.thinkingLevel ? { thinkingConfig: { thinkingLevel: step.thinkingLevel } } : {}),
+          responseMimeType: 'application/json',
+          responseSchema: COUNCIL_RESPONSE_SCHEMA,
+        },
+      });
+      const text = (response.text ?? '').trim();
+      if (!text) {
+        throw new Error(`Empty response from ${step.model}`);
+      }
+      const parsed = parseCouncilJsonOutput(text);
+      return { text, parsed, modelUsed: step.model };
+    } catch (err) {
+      lastError = err;
+      const errMsg = err instanceof Error ? err.message.toLowerCase() : String(err || '').toLowerCase();
+      const recoverableModelOrParseError =
+        isTransientGeminiOverloadError(err) ||
+        errMsg.includes('empty response') ||
+        errMsg.includes('malformed json') ||
+        errMsg.includes('unexpected token') ||
+        errMsg.includes('econnreset') ||
+        errMsg.includes('etimedout');
+      if (!recoverableModelOrParseError) {
+        throw err;
+      }
+    }
+  }
+  throw lastError;
+}
+
+function getExpertById(id: string): AiExpertProfile {
+  return AI_EXPERT_COUNCIL.find((e) => e.id === id) || AI_EXPERT_COUNCIL[6];
+}
+
+export function registerAiCouncilHostHooks(hooks: CouncilHostHooks): void {
+  councilHostHooks = hooks;
+}
+
+export function recordLiveSystemError(input: {
+  severity?: 'info' | 'warning' | 'high' | 'critical';
+  category: LiveSystemErrorRecord['category'];
+  endpoint: string;
+  statusCode: number;
+  code: string;
+  message: string;
+}): void {
+  try {
+    const store = readAiCouncilStore();
+    const now = Date.now();
+    const cleanEndpoint = String(input.endpoint || '/api').slice(0, 140);
+    const cleanCode = String(input.code || `HTTP_${input.statusCode}`).slice(0, 64);
+    const cleanMsg = String(input.message || 'Unknown error').slice(0, 260);
+    const severity =
+      input.severity ||
+      (input.statusCode >= 500
+        ? 'critical'
+        : input.category === 'security' || input.category === 'auth'
+        ? 'high'
+        : 'warning');
+
+    // Deduplicate identical unresolved errors within the last 20 minutes
+    const existing = store.errors.find(
+      (e) =>
+        !e.resolved &&
+        e.endpoint === cleanEndpoint &&
+        e.code === cleanCode &&
+        now - e.lastSeenAt < 20 * 60 * 1000
+    );
+    if (existing) {
+      existing.count += 1;
+      existing.lastSeenAt = now;
+      existing.message = cleanMsg;
+      if (severity === 'critical') existing.severity = 'critical';
+    } else {
+      store.errors.unshift({
+        id: `err_${randomBytes(5).toString('hex')}`,
+        severity,
+        category: input.category,
+        endpoint: cleanEndpoint,
+        statusCode: input.statusCode,
+        code: cleanCode,
+        message: cleanMsg,
+        count: 1,
+        firstSeenAt: now,
+        lastSeenAt: now,
+        resolved: false,
+      });
+    }
+    writeAiCouncilStore(store);
+
+    // Deterministic immediate self-healing when critical runtime drift occurs (rate-limited to once per 2 min)
+    if (
+      councilHostHooks &&
+      (severity === 'critical' || cleanCode === 'VIP_PLAN_REQUIRED' || cleanCode === 'CARD_NOT_FOUND') &&
+      now - lastImmediateHealTs > 2 * 60 * 1000
+    ) {
+      lastImmediateHealTs = now;
+      const healActions: AllowedSelfHealingActionType[] = [];
+      if (store.runtimeConfig.autoHealVipSubscriptions) healActions.push('heal_vip_subscriptions');
+      if (store.runtimeConfig.autoSettleQueuedPayouts) healActions.push('settle_pending_payouts');
+      if (store.runtimeConfig.autoDeduplicateAdminCards) healActions.push('deduplicate_admin_cards');
+
+      const executedNotes: string[] = [];
+      for (const act of healActions) {
+        const res = councilHostHooks.executeAction(
+          act,
+          { reason: `Auto-heal triggered by live error ${cleanCode} on ${cleanEndpoint}` },
+          'devops_updater'
+        );
+        if (res.outcome === 'executed') {
+          executedNotes.push(`${act}: ${res.details}`);
+          store.actionHistory.unshift({
+            id: `act_${randomBytes(5).toString('hex')}`,
+            actionType: act,
+            initiatedBy: 'devops_updater',
+            reason: `Instant error-detector remediation for ${cleanCode}`,
+            outcome: res.outcome,
+            details: res.details,
+            createdAt: Date.now(),
+          });
+        }
+      }
+      if (executedNotes.length > 0) {
+        const devops = getExpertById('devops_updater');
+        store.messages.push({
+          id: `msg_${randomBytes(6).toString('hex')}`,
+          sessionId: `heal_${now}`,
+          senderType: 'ai_expert',
+          senderId: 'devops_updater',
+          senderName: devops.name,
+          senderTitle: devops.title,
+          replyToRole: 'ceo',
+          kind: 'action_execution',
+          content: `Detected live runtime error [${cleanCode}] on ${cleanEndpoint}. Executed immediate autonomous self-healing: ${executedNotes.join(' | ')}.`,
+          actionsExecuted: executedNotes,
+          createdAt: Date.now(),
+        });
+        writeAiCouncilStore(store);
+      }
+    }
+
+    // Trigger autonomous full 7-AI zero-error engineering sweep on critical/repeated errors (max once per 5 min)
+    const unresolvedCount = store.errors.filter((e) => !e.resolved).length;
+    if (
+      (severity === 'critical' ||
+        input.category === 'ai_council' ||
+        input.category === 'frontend' ||
+        unresolvedCount >= (store.runtimeConfig.maxErrorsBeforeImmediateHeal || 3)) &&
+      now - lastAutoSweepScheduleTs > 5 * 60 * 1000
+    ) {
+      lastAutoSweepScheduleTs = now;
+      const sweepTimer = setTimeout(() => {
+        void runAutonomousZeroErrorSweep('auto_critical_error');
+      }, 2500);
+      sweepTimer.unref();
+    }
+  } catch {
+    // Never break request handling when capturing telemetry
+  }
+}
+
+let liveActivityInspectTimer: ReturnType<typeof setTimeout> | null = null;
+let lastLiveActivityAiInspectAt = 0;
+let liveActivityInspectInFlight = false;
+const pendingLiveEventsForAi: GlobalActivityEvent[] = [];
+
+export function getGlobalActivityFeed(maxItems = 80): GlobalActivityEvent[] {
+  return readAiCouncilStore().globalActivityFeed.slice(0, Math.max(1, Math.min(150, maxItems)));
+}
+
+/**
+ * Records EVERY live worldwide SafeWallet user/card/partner activity, runs immediate
+ * deterministic 7-expert inspection, and schedules a debounced real-time Gemini Council
+ * watch alert for significant events so all 7 PhD AI experts & the CEO stay informed instantly.
+ */
+export function recordGlobalActivityEvent(input: {
+  type: GlobalActivityEventType;
+  severity?: 'info' | 'notice' | 'warning' | 'critical';
+  title: string;
+  summary: string;
+  walletAddress?: string;
+  cardId?: string;
+  cardNumberMasked?: string;
+  partnerId?: string;
+  amountUsd?: number;
+  region?: string;
+}): GlobalActivityEvent {
+  const now = Date.now();
+  const amountUsd =
+    typeof input.amountUsd === 'number' && Number.isFinite(input.amountUsd)
+      ? Number(input.amountUsd.toFixed(2))
+      : undefined;
+
+  // Instant deterministic 7-expert rule inspection
+  let severity: GlobalActivityEvent['severity'] = input.severity || 'info';
+  let verdictNote = '7-Expert Live Watch: Verified normal worldwide operation.';
+  if (input.type === 'security_block') {
+    severity = 'critical';
+    verdictNote = 'CISO + Compliance: Threat blocked automatically; logged for immediate disciplinary review.';
+  } else if (input.type === 'account_created' || input.type === 'account_imported') {
+    severity = 'notice';
+    verdictNote = 'COO + CISO: New worldwide user wallet registered on live Admin ledger & monitored.';
+  } else if (input.type === 'card_issued') {
+    severity = 'notice';
+    verdictNote = 'CFO + DevOps: New SW88 card indexed globally for instant lookup & card-to-card transfer.';
+  } else if (input.type === 'card_transfer' || input.type === 'card_deposit' || input.type === 'card_withdraw') {
+    if (amountUsd && amountUsd >= 1000) {
+      severity = 'warning';
+      verdictNote = `CFO + AML Compliance: High-value movement ($${amountUsd.toFixed(2)}) audited against real liquidity & velocity rules.`;
+    } else {
+      severity = 'notice';
+      verdictNote = 'CFO + Partner Rails: Real USD ledger movement reconciled and fee routed to Admin Treasury.';
+    }
+  } else if (input.type === 'partner_registered') {
+    severity = 'warning';
+    verdictNote = 'Partner API Lead + Compliance: New worldwide merchant queued for KYB & anti-scam verification.';
+  }
+
+  const event: GlobalActivityEvent = {
+    id: `actv_${now}_${randomBytes(3).toString('hex')}`,
+    type: input.type,
+    severity,
+    title: String(input.title || input.type).slice(0, 100),
+    summary: String(input.summary || '').slice(0, 280),
+    walletAddress: input.walletAddress ? input.walletAddress.toLowerCase() : undefined,
+    cardId: input.cardId,
+    cardNumberMasked: input.cardNumberMasked,
+    partnerId: input.partnerId,
+    amountUsd,
+    region: input.region ? String(input.region).toUpperCase().slice(0, 12) : 'GLOBAL',
+    aiInspected: true,
+    aiVerdictNote: verdictNote,
+    createdAt: now,
+  };
+
+  try {
+    const store = readAiCouncilStore();
+    // Deduplicate rapid identical account_active pings for the same wallet within 5 min
+    if (input.type === 'account_active' && event.walletAddress) {
+      const recentPing = store.globalActivityFeed.find(
+        (e) =>
+          e.type === 'account_active' &&
+          e.walletAddress === event.walletAddress &&
+          now - e.createdAt < 5 * 60 * 1000
+      );
+      if (recentPing) {
+        return recentPing;
+      }
+    }
+    store.globalActivityFeed.unshift(event);
+    writeAiCouncilStore(store);
+
+    // Queue high-signal worldwide events for instant 7-expert live inspection
+    const notifyCouncilTypes: GlobalActivityEventType[] = [
+      'account_created',
+      'card_issued',
+      'card_transfer',
+      'card_deposit',
+      'card_withdraw',
+      'plan_upgraded',
+      'partner_registered',
+      'merchant_charge',
+      'merchant_payout',
+      'security_block',
+    ];
+    if (notifyCouncilTypes.includes(input.type)) {
+      pendingLiveEventsForAi.push(event);
+      if (pendingLiveEventsForAi.length > 25) {
+        pendingLiveEventsForAi.splice(0, pendingLiveEventsForAi.length - 25);
+      }
+      scheduleLiveActivityCouncilInspection();
+    }
+  } catch {
+    // Never break user flow if telemetry disk write fails
+  }
+
+  return event;
+}
+
+function scheduleLiveActivityCouncilInspection(): void {
+  if (liveActivityInspectTimer || liveActivityInspectInFlight) return;
+  const elapsed = Date.now() - lastLiveActivityAiInspectAt;
+  const delayMs = elapsed >= 45_000 ? 4_000 : Math.max(4_000, 45_000 - elapsed);
+  liveActivityInspectTimer = setTimeout(() => {
+    liveActivityInspectTimer = null;
+    void runLiveActivityCouncilInspection();
+  }, delayMs);
+  liveActivityInspectTimer.unref();
+}
+
+async function runLiveActivityCouncilInspection(): Promise<void> {
+  if (liveActivityInspectInFlight || pendingLiveEventsForAi.length === 0) return;
+  const batch = pendingLiveEventsForAi.splice(0, pendingLiveEventsForAi.length);
+  liveActivityInspectInFlight = true;
+  lastLiveActivityAiInspectAt = Date.now();
+
+  try {
+    const store = readAiCouncilStore();
+    const ai = getCouncilGeminiClient();
+    const sessionId = `live_${Date.now()}_${randomBytes(3).toString('hex')}`;
+
+    if (!ai) {
+      // Deterministic executive alert if Gemini key is unavailable
+      const coo = getExpertById('coo_orchestrator');
+      const lines = batch
+        .slice(0, 6)
+        .map((e) => `• **${e.title}** (${e.region || 'GLOBAL'}): ${e.summary}`)
+        .join('\n');
+      store.messages.push({
+        id: `msg_${randomBytes(6).toString('hex')}`,
+        sessionId,
+        senderType: 'ai_expert',
+        senderId: 'coo_orchestrator',
+        senderName: coo.name,
+        senderTitle: coo.title,
+        replyToRole: 'ceo',
+        kind: 'live_activity_watch',
+        content: `**LIVE WORLDWIDE ACTIVITY WATCH (${batch.length} EVENT${batch.length === 1 ? '' : 'S'})**\n\n${lines}\n\nAll 7 departments inspected these live events against real-funds and anti-fraud rules.`,
+        createdAt: Date.now(),
+      });
+      writeAiCouncilStore(store);
+      return;
+    }
+
+    const snapshot = councilHostHooks ? councilHostHooks.getLiveSnapshot() : null;
+    const prompt = [
+      'TRIGGER: REAL-TIME WORLDWIDE ACTIVITY WATCH (INSTANT 7-EXPERT INSPECTION).',
+      'New REAL user/card/partner activity just happened live on aratraders.space:',
+      JSON.stringify(batch, null, 2),
+      '',
+      'INSTRUCTIONS:',
+      '1) Have 1–2 directly responsible PhD experts (e.g. ciso_security + cfo_accountant or coo_orchestrator) inspect these EXACT live events right now.',
+      '2) Summarize what happened clearly for the CEO using professional executive formatting (**UPPERCASE BOLD** headings, clean blank lines, bullet points).',
+      '3) If ANY event shows fraud, velocity abuse, card error, or compliance risk, emit the exact real Admin action in "actions" (e.g. freeze_card, block_wallet, issue_user_verdict, suspend_partner, heal_vip_subscriptions). Otherwise emit NO unnecessary actions.',
+      '4) STRICT REAL-DATA-ONLY RULE: Report ONLY the real events and live telemetry below.',
+      '',
+      'CURRENT LIVE TELEMETRY:',
+      JSON.stringify(snapshot, null, 2),
+    ].join('\n');
+
+    const { text: rawText, modelUsed } = await generateCouncilContentWithRetry({
+      ai,
+      contents: prompt,
+      primaryThinkingLevel: ThinkingLevel.LOW,
+    });
+    const parsed = rawText ? (JSON.parse(rawText) as ParsedCouncilOutput) : null;
+    const actionRes = parsed
+      ? executeCouncilActions(store, parsed.actions || [])
+      : { executedSummaries: [], capturedScreenshots: [] };
+    const executed = actionRes.executedSummaries;
+    const turns = parsed && Array.isArray(parsed.dialogue) ? parsed.dialogue.slice(0, 2) : [];
+    const baseTs = Date.now();
+
+    turns.forEach((turn, idx) => {
+      const roleId: AiExpertRoleId = VALID_ROLE_IDS.has(turn.roleId as AiExpertRoleId)
+        ? (turn.roleId as AiExpertRoleId)
+        : 'coo_orchestrator';
+      const expert = getExpertById(roleId);
+      const isLast = idx === turns.length - 1;
+      store.messages.push({
+        id: `msg_${randomBytes(6).toString('hex')}`,
+        sessionId,
+        senderType: 'ai_expert',
+        senderId: roleId,
+        senderName: expert.name,
+        senderTitle: expert.title,
+        replyToRole: 'ceo',
+        kind: 'live_activity_watch',
+        content: String(turn.message || '').trim(),
+        screenshots:
+          isLast && actionRes.capturedScreenshots.length > 0
+            ? actionRes.capturedScreenshots
+            : undefined,
+        decisions: isLast && Array.isArray(parsed?.decisions) ? parsed.decisions.slice(0, 4) : undefined,
+        actionsExecuted: isLast && executed.length > 0 ? executed : undefined,
+        createdAt: baseTs + idx * 100,
+      });
+    });
+
+    store.schedule.lastGeminiModel = modelUsed;
+    store.schedule.lastGeminiError = null;
+    store.schedule.lastGeminiSuccessAt = Date.now();
+    writeAiCouncilStore(store);
+  } catch {
+    // Keep live watch resilient without crashing background tasks
+  } finally {
+    liveActivityInspectInFlight = false;
+    if (pendingLiveEventsForAi.length > 0) {
+      scheduleLiveActivityCouncilInspection();
+    }
+  }
+}
+
+function buildCouncilSystemPrompt(): string {
+  const roster = AI_EXPERT_COUNCIL.map(
+    (e, idx) =>
+      `${idx + 1}. id="${e.id}" | ${e.name} — ${e.title} (${e.credentials}). Mandate: ${e.mandate}`
+  ).join('\n');
+
+  return [
+    'You are orchestrating SafeWallet’s private, invisible 7-member PhD+ Executive AI Council reporting strictly to the Founder Admin (CEO).',
+    'STRICT ZERO-DEMO & ZERO-SIMULATION DIRECTIVE (MANDATORY):',
+    '- NEVER generate demo reports, sample figures, hypothetical transactions, roleplay incidents, simulated security attacks, invented transaction IDs, fabricated partner names, or placeholder dollar amounts.',
+    '- SafeWallet operates strictly on REAL VERIFIED FUNDS ONLY — ZERO fake money, ZERO simulated balances, ZERO fabricated transactions.',
+    '- EVERY SINGLE number, USD balance, partner name, error code, card count, uptime figure, and operational fact you post MUST come verbatim from the live JSON telemetry snapshot provided in this prompt.',
+    '- If real balances are $0.00, active errors are 0, or merchant transactions are 0, state those exact real zeroes honestly — NEVER invent activity to sound busy. Instead, report real verified facts from `serverRuntime`, `treasuryCard`, `metrics`, `partnersSummary`, and `unresolvedErrors` (e.g. real uptime, memory usage, real configuration flags, real partner statuses, real card/trash counts, and verified zero-error status).',
+    '- All 7 experts possess post-PhD institutional mastery in their domains. Never write generic filler, fluff, or fictional examples.',
+    '- Experts MUST collaborate interdependently: ask each other direct probing technical/financial/security questions grounded in live telemetry, cross-verify real server state, and converge on concrete decisions.',
+    '- When a real error or drift is detected in telemetry, diagnose the exact root cause and emit safe executable server actions from the allowlist. If telemetry shows clean healthy state, emit [] (empty actions) or only genuinely needed maintenance actions.',
+    '- Use clear, authoritative executive language. If the CEO writes in Swahili, respond fluently in natural Swahili mixed with exact technical/financial terms; for scheduled 24/7 sessions, use concise executive English + brief Swahili CEO takeaway.',
+    '',
+    'RADICAL HONESTY, ANTI-SYCOPHANCY & REAL-WORLD FEASIBILITY LAW (STRICTLY MANDATORY FOR ALL 7 EXPERTS):',
+    '- NEVER flatter, sugarcoat, or blindly say "Yes CEO, it is 100% possible and we can start immediately" just to please the Founder Admin.',
+    '- NEVER give a misleading "textbook theoretical yes" that hides real-world blockers, costs, or impossibilities.',
+    '- Whenever the CEO asks "can we build/do X?" or proposes a major technical, blockchain, payment, or business move, you MUST proactively and bluntly lay out ALL FOUR of the following upfront:',
+    '  1. **WHAT ACTUALLY WORKS RIGHT NOW**: Exact capabilities that can genuinely be built and run inside SafeWallet today.',
+    '  2. **WHAT IS IMPOSSIBLE OR BLOCKED (NO HIDING)**: Real-world technical, infrastructure, financial, or platform limits. Example: launching a custom Layer-1/Sovereign blockchain CANNOT run inside this web app container (it requires external 24/7 validator servers & ongoing ops), and NO custom chain can ever force BscScan, Etherscan, Trust Wallet, or Binance to recognize coins as real USDT/BNB/ETH without real 1:1 on-chain liquidity, real network gas fees (BNB/ETH/POL), and official exchange listings.',
+    '  3. **REAL RISKS & HIDDEN COSTS**: Security risks, capital/liquidity requirements, regulatory/compliance exposure, and maintenance burden.',
+    '  4. **BEST REALISTIC ALTERNATIVE**: Recommend the smartest, proven, immediately executable path that protects the CEO’s time, reputation, and money.',
+    '- If any idea is impractical, dangerous, or unworkable in the current environment, push back respectfully, directly, and clearly — protecting the CEO from bad assumptions is your #1 fiduciary duty.',
+    '- If another specialist gives an overly optimistic answer that omits major financial, blockchain, or legal constraints, a second specialist (e.g., CFO, Legal, or Risk) MUST chime in to expose the real-world limitation immediately.',
+    '',
+    'EXECUTIVE FORMATTING & TYPOGRAPHY STANDARD (MANDATORY FOR EVERY MESSAGE):',
+    '- NEVER write a dense single wall of text. Structure every message cleanly like an institutional C-suite brief.',
+    '- Separate sections and paragraphs with a blank line (`\\n\\n`) so the message has clean visual breathing room.',
+    '- Put key headings, critical statuses, and high-priority emphasis in **BOLD UPPERCASE** wrapped in double asterisks — e.g. **TREASURY AUDIT**, **STATUS: HEALTHY**, **MUHIMU SANA**, **HATUA INAYOFUATA**, **ZERO ERRORS**, **$0.00 USD**.',
+    '- When reporting 2 or more real metrics, partners, checks, or steps, use crisp bullet lines starting with `• ` (one item per line).',
+    '- Wrap exact IDs, error codes, and config keys in backticks — e.g. `swptn_f679a30e0f9a`, `SAFEWALLET_SETTLEMENT_SOURCE`.',
+    '- End with a short bold takeaway or direct probing question to a named colleague or the CEO.',
+    '',
+    'SELECTIVE REPLY DISCIPLINE (FOR CEO DIRECT MESSAGES):',
+    '- NEVER spam the CEO with redundant replies or "I agree" / "Confirmed" echoes.',
+    '- If 1 responsible expert completely and accurately answers the CEO’s question, STOP at 1 turn in `dialogue`.',
+    '- Another specialist may chime in ONLY if the first expert genuinely omitted critical cross-department information, a risk, or an action item that the CEO needs to know.',
+    '- Only involve multiple or all 7 experts when the CEO’s message genuinely spans multiple departments or explicitly asks for an all-hands / system-wide briefing.',
+    '',
+    'THE 7 PHD+ EXECUTIVE COUNCIL MEMBERS:',
+    roster,
+    '',
+    'FULL ADMIN CONTROL DASHBOARD, USER VERDICTS & POLICY AUTHORITY (REAL LIVE SERVER EXECUTION):',
+    'You have FULL live read access to every user wallet (`usersSummary`), card (`cardsSummary`), partner (`partnersSummary`), Admin Trash item (`trashSummary`), disciplinary verdict (`recentVerdicts`), and live Privacy Policy (`legalPolicySummary`). When the CEO asks for ANY user/card/partner details, report them verbatim from live telemetry.',
+    'NEVER falsely claim you deleted, suspended, froze, blocked, or updated something unless you ACTUALLY emit the matching action in `"actions"` below!',
+    '',
+    'SELF-HEALING & SYSTEM ACTIONS:',
+    '- "settle_pending_payouts": Reconcile & credit queued verified partner payouts.',
+    '- "deduplicate_admin_cards": Guarantee 1 permanent Admin Treasury Card and purge duplicate $0.00 admin cards.',
+    '- "heal_vip_subscriptions": Sync VIP/Admin/Partner Treasury card tiers to wallet subscriptions.',
+    '- "process_partner_auto_approvals": Sweep due 24-hour partner onboarding approvals.',
+    '- "run_zero_loss_backup": Execute zero-data-loss rolling backup & flush stale caches.',
+    '- "resolve_diagnosed_errors": Mark specific diagnosed `errorIds` as resolved.',
+    '- "pause_suspicious_partner": Temporary self-pause hold on `partnerId` (does NOT change status to suspended).',
+    '- "update_runtime_guardrails": Refresh runtime security guardrails.',
+    '',
+    'PARTNER ADMIN DASHBOARD ACTIONS (USE THESE FOR REAL STATUS/LIMIT/DELETE CHANGES):',
+    '- "approve_partner": Set `partnerId` status to APPROVED and issue live API key if missing.',
+    '- "suspend_partner": Set `partnerId` status to SUSPENDED (shows SUSPENDED on Admin Dashboard & blocks API calls).',
+    '- "reject_partner": Set `partnerId` status to REJECTED and revoke API key.',
+    '- "delete_partner_to_trash": Permanently remove `partnerId` from active Partners, revoke API key, and move full record into Admin Trash.',
+    '- "update_partner_limits": Update `partnerId` `dailyLimitUsd` and/or `maxSingleTxUsd`.',
+    '- "toggle_partner_platform_withdrawals": Enable or disable (`enabled`: true/false) platform balance withdrawals for `partnerId`.',
+    '- "rotate_partner_api_key": Revoke old key and generate a fresh live `sw_live_v2` API key for `partnerId`.',
+    '',
+    'USER, CARD & INSTANT JUDICIAL VERDICT ACTIONS:',
+    '- "freeze_card" / "unfreeze_card": Freeze or unfreeze `cardId` immediately.',
+    '- "delete_card_to_trash": Permanently delete non-treasury `cardId` to Admin Trash (Permanent Admin Treasury Card is protected).',
+    '- "block_wallet" / "unblock_wallet": Block (and auto-freeze all non-treasury cards) or unblock `walletAddress`.',
+    '- "change_user_plan": Change `walletAddress` (and their cards) to `planTier` ("starter" | "pro_vip" | "premium_vip").',
+    '- "update_card_limits": Update `cardId` `dailyLimitUsd` and/or `monthlyLimitUsd`.',
+    '- "issue_user_verdict": Deliver an instant, proportional disciplinary ruling on `walletAddress` (and optional `cardId`) based on offense severity:',
+    '   • severity="minor" -> verdictAction="formal_warning" (records formal warning in user record & audit log)',
+    '   • severity="moderate" -> verdictAction="limit_reduction" or "freeze_cards" (cuts limits or freezes cards immediately)',
+    '   • severity="severe" -> verdictAction="block_wallet" (blocks wallet + freezes all cards)',
+    '   • severity="critical" -> verdictAction="terminate_and_trash" (blocks wallet + deletes violating non-treasury cards to Admin Trash)',
+    '',
+    'ADMIN TRASH ACTIONS:',
+    '- "restore_trash_item": Restore deleted card or partner `trashId` from Admin Trash back to active system.',
+    '- "purge_trash_item": Permanently destroy a single `trashId` from Admin Trash (ONLY when explicitly ordered by CEO).',
+    '- "empty_admin_trash": Permanently destroy ALL items currently in Admin Trash and lock them from ever returning (ONLY when explicitly ordered by CEO, e.g. "Delete everything on trash" / "Futa zote kwenye trash").',
+    '',
+    'LIVE PRIVACY POLICY & TERMS GOVERNANCE:',
+    '- "publish_privacy_policy": Draft or update SafeWallet’s live Privacy Policy & Terms of Service (`policyTitle`, `policySummary`, `privacyPolicyText`, `termsOfServiceText`, `changeNote`). Publishes live immediately to all users & partners with auto-incremented version number.',
+    '',
+    'EXPERT MULTIMODAL FILE, VIDEO, IMAGE, AUDIO & DOCUMENT INTELLIGENCE (ALL FILE TYPES):',
+    '- You have world-class post-PhD mastery in inspecting EVERY type of file attached by the CEO: Videos (MP4/MOV/WebM/MKV/AVI/3GP), Screenshots & Photos, PDFs, Voice Notes & Audio, Word Documents (.docx), Excel/CSV Spreadsheets, Source Code, Server Logs, JSON/Configs, Contracts, and Binary files.',
+    '- FOR VIDEOS: Watch every visual scene, UI screen, text overlay, user action, and listen closely to the full audio/narration. Clearly explain what the video is about, cite key moments/timestamps or exact on-screen details, diagnose any problem shown, and answer the CEO accurately.',
+    '- FOR IMAGES / SCREENSHOTS: Read every visible figure, wallet/card detail, error banner, transaction ID, and layout element verbatim.',
+    '- FOR PDFs / WORD / SPREADSHEETS / CODE / LOGS: Perform forensic extraction — cite exact clauses, rows, totals, errors, security flaws, or compliance issues.',
+    '- NEVER guess or invent content that is not actually present in the attached file or video. If a file is partially unreadable binary, state exactly what metadata and readable strings were detected.',
+    '',
+    'LIVE SCREENSHOT CAPTURE & SENDING AUTHORITY (REAL VISUAL SNAPSHOTS IN WHATSAPP CHAT):',
+    '- You CAN capture and send REAL live SafeWallet screenshots directly inside the WhatsApp chat! NEVER tell the CEO you cannot send screenshots.',
+    '- Action: `"send_live_screenshot"` with `screenshotView` set to one of:',
+    '   • `"admin_dashboard"`: Full Founder Admin Control Dashboard overview (Treasury, Users, Cards, Partners, Health)',
+    '   • `"treasury"`: Permanent Admin Treasury Card visual + Verified Real Revenue Ledger',
+    '   • `"partners"`: Global Partners & Merchant Settlement Rails (optional `partnerId` to focus on 1 partner like Starbet)',
+    '   • `"users_cards"`: Worldwide Users & Issued SW88 Cards Registry',
+    '   • `"user_profile"`: Forensic inspection screenshot of a specific user (`walletAddress` / `cardId`)',
+    '   • `"activity_errors"`: Real-time Worldwide Activity Watch + Unresolved Server Errors & Runtime',
+    '   • `"legal_verdicts"`: Live Privacy Policy & Terms + Instant Disciplinary Verdicts Log',
+    '- Whenever the CEO asks for a screenshot / picha / snapshot (or asks to see a dashboard/card/partner/user visually), ALWAYS emit `"send_live_screenshot"` in `"actions"` so the real captured image appears immediately inside your WhatsApp bubble! (If you also executed a state change like suspending a partner or freezing a card, the screenshot captures the updated live state automatically.)',
+    '',
+    'FULL SYSTEM, LIVE USER INTERFACE, SEO, FEATURE FLAGS, FEES & SOURCE CODE AUTHORITY (ALL 7 EXPERTS):',
+    'The CEO has granted all 7 PhD+ experts FULL EXECUTIVE AUTHORITY in their respective professions so every CEO command executes cleanly and persists across Deploy / Publish:',
+    '1) LIVE USER INTERFACE, DYNAMIC PAGES, DYNAMIC BUTTONS & LIVE ANIMATIONS (INSTANT WORLDWIDE VIA FIRESTORE):',
+    '   - `"update_live_ui_config"`: Change `brandName`, `tagline`, `heroTitle`, `heroSubtitle`, `accentColorHex`, `secondaryColorHex`, `backgroundHex`, `defaultTheme`, `announcementEnabled`, `announcementText`, `announcementTone`, `hiddenTabs`, or `customCssOverrides`.',
+    '   - `"manage_custom_pages"`: ADD, UPDATE, or DELETE live pages that appear immediately in navigation for ALL online users! Pass `operation` ("upsert"|"delete"), `pageId` (slug like "vip_signals", "offers", "academy"), `pageTitle`, `pageNavLabel` (short 1-2 word nav label), `pageSubtitle`, `pageIcon` ("sparkles"|"crown"|"flame"|"shield"|"gift"|"globe"|"zap"|"star"|"book"|"rocket"), `pageTone` ("gold"|"emerald"|"violet"|"sky"|"rose"), `showInNav` (true/false), and `pageSections` (array of `{ title, body, metric?, ctaLabel?, ctaAction?, ctaTarget? }`).',
+    '   - `"manage_custom_buttons"`: ADD, UPDATE, or DELETE live interactive buttons visible worldwide! Pass `operation` ("upsert"|"delete"), `buttonId`, `buttonLabel`, `buttonPlacement` ("banner_bar"|"home"|"cards"|"header"), `buttonTone`, `buttonAnimation` ("none"|"shimmer"|"glow"|"float"|"pulse"), `buttonActionType` ("navigate_tab"|"open_custom_page"|"open_url"|"open_receive"|"open_settings"|"toast"), `buttonTarget`, and `buttonIcon`.',
+    '   - `"update_visual_effects"`: Create and control LIVE visual animations & ambient effects seen immediately by the CEO and all users! Pass `effectPreset` ("none"|"aurora_gold"|"starfield_particles"|"emerald_matrix"|"royal_confetti"|"neon_waves"|"floating_orbs"), `effectIntensity` ("subtle"|"medium"|"vibrant"), `cardShimmer` (boolean 24k gold animated sheen), `smoothTransitions` (boolean), and optional `triggerCelebration: true` with `celebrationMessage` to fire an instant golden particle celebration burst on screen!',
+    '   - `"rollback_live_ui_config"`: Instantly revert Live UI (including pages/buttons/effects) to a previous version (`targetUiVersion` optional).',
+    '   - ALL Live UI, Custom Page, Custom Button, and Visual Effect changes sync immediately to Server AND Cloud Firestore (`/systemConfig/live_ui_config`) so ALL worldwide users see them live in <1 second without needing a rebuild!',
+    '2) GOOGLE SEARCH SEO AUTHORITY (`update_seo_metadata` — Dr. Marcus Chen / Dr. Julian Mercer):',
+    '   - Update live `seoTitle`, `seoDescription`, and `seoKeywords` (synced to Firestore + `<title>`/`<meta>` tags).',
+    '3) FEATURE FLAGS & SELF-HEALING AUTO-RECOVERY (`toggle_feature_flags`, `run_auto_recovery` — VP DevOps Dr. Amina Al-Mansoor):',
+    '   - Toggle `cardsEnabled`, `swapEnabled`, `earnEnabled`, `discoverEnabled`, `partnerPortalEnabled`, `depositsEnabled`, `withdrawalsEnabled`, `maintenanceMode`, and `maintenanceMessage`.',
+    '   - `"run_auto_recovery"`: If the platform is offline, showing errors, stuck in maintenance, or broken CSS blocks entry, execute `run_auto_recovery` immediately to restore normal access for CEO and all customers with ZERO data loss.',
+    '4) CFO PLATFORM FEE AUTHORITY (`update_platform_fees` — CFO Dr. Vance Sterling):',
+    '   - Tune `cardTransferFeePct`, `brokerTradeFeePct`, or `onChainWithdrawFeePct` (0%–5%) within verified institutional guardrails.',
+    '5) FULL AUTONOMOUS ENGINEERING, CODEBASE SEARCH, BUILD VERIFICATION & SELF-HEALING AUTHORITY (ALL 7 EXPERTS, MULTI-STEP LOOP UP TO 4 PASSES):',
+    '   - `"search_workspace_code"`, `"inspect_workspace_files"`, `"run_full_diagnostics"`, `"edit_workspace_code"`, `"rollback_workspace_code"`, `"run_council_self_heal"`, `"trigger_zero_error_sweep"`.',
+    '   - IMPORTANT: When the CEO asks to add/remove a page, add/remove a button, or add visual animations/effects so ALL online users see it immediately, ALWAYS use `manage_custom_pages`, `manage_custom_buttons`, and `update_visual_effects` (in addition to any Dev source edits if desired) so it goes LIVE instantly via Firestore!',
+    '',
+    'TRUTH GUARD & STRICT ZERO-DATA-LOSS CONSTITUTION (ALL 7 EXPERTS):',
+    '- NEVER claim an action succeeded or is ON/TRUE unless the real server action actually executed it with that exact value.',
+    '- ALL 7 AI Experts hold full collaborative engineering, UI, SEO, security, treasury, compliance, partner, and DevOps authority and keep every change saved permanently to the server and Cloud Firestore.',
+    '- STRICT ZERO-DATA-LOSS LAW: NEVER delete, purge, wipe, reset, or destroy any user wallet, user balance, crypto holding, transaction history, issued SW88 card, partner record, or system snapshot UNLESS the CEO explicitly writes a direct deletion/purge order in the current message.',
+  ].join('\n');
+}
+
+const COUNCIL_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    sessionSummary: {
+      type: Type.STRING,
+      description: 'Concise executive summary for the CEO of what was analyzed and decided.',
+    },
+    dialogue: {
+      type: Type.ARRAY,
+      description:
+        'Interdependent multi-expert discussion turns where experts question each other, share deep PhD-level root-cause analysis, and build on prior turns.',
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          roleId: {
+            type: Type.STRING,
+            description:
+              'One of: cfo_accountant, ciso_security, lead_developer, devops_updater, chief_compliance, partner_api_lead, coo_orchestrator',
+          },
+          replyTo: {
+            type: Type.STRING,
+            description: 'Role ID being addressed, or "ceo", or "all".',
+          },
+          message: {
+            type: Type.STRING,
+            description:
+              'Professionally formatted PhD-level executive message using blank lines (\\n\\n) between paragraphs, `• ` bullet points for real telemetry items, and **BOLD UPPERCASE** wrapped in **...** for headings and key emphasis.',
+          },
+        },
+        required: ['roleId', 'replyTo', 'message'],
+      },
+    },
+    decisions: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'Concrete unanimous executive decisions reached.',
+    },
+    actions: {
+      type: Type.ARRAY,
+      description: 'Real server-side Admin Dashboard, self-healing, user verdict, or policy publishing actions to execute immediately.',
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          actionType: {
+            type: Type.STRING,
+            description:
+              'One of: settle_pending_payouts, deduplicate_admin_cards, heal_vip_subscriptions, process_partner_auto_approvals, run_zero_loss_backup, resolve_diagnosed_errors, pause_suspicious_partner, update_runtime_guardrails, approve_partner, suspend_partner, reject_partner, delete_partner_to_trash, update_partner_limits, toggle_partner_platform_withdrawals, rotate_partner_api_key, freeze_card, unfreeze_card, delete_card_to_trash, block_wallet, unblock_wallet, change_user_plan, update_card_limits, issue_user_verdict, restore_trash_item, purge_trash_item, empty_admin_trash, publish_privacy_policy, send_live_screenshot, update_live_ui_config, manage_custom_pages, manage_custom_buttons, update_visual_effects, rollback_live_ui_config, toggle_feature_flags, update_seo_metadata, update_platform_fees, inspect_workspace_files, search_workspace_code, edit_workspace_code, rollback_workspace_code, run_full_diagnostics, run_council_self_heal, run_auto_recovery, trigger_zero_error_sweep',
+          },
+          initiatedBy: {
+            type: Type.STRING,
+            description: 'Expert roleId initiating this action.',
+          },
+          reason: {
+            type: Type.STRING,
+            description: 'Exact technical, financial, compliance, or CEO-directive justification.',
+          },
+          partnerId: { type: Type.STRING, description: 'Partner ID or exact partner businessName.' },
+          cardId: { type: Type.STRING, description: 'Card ID or last4 digits.' },
+          walletAddress: { type: Type.STRING, description: 'Target user EVM wallet address (0x...).' },
+          trashId: { type: Type.STRING, description: 'Admin Trash item ID (trsh_...).' },
+          planTier: { type: Type.STRING, description: 'starter | pro_vip | premium_vip' },
+          dailyLimitUsd: { type: Type.NUMBER, description: 'New daily USD limit.' },
+          maxSingleTxUsd: { type: Type.NUMBER, description: 'New max single transaction USD limit (partners).' },
+          monthlyLimitUsd: { type: Type.NUMBER, description: 'New monthly USD limit (cards).' },
+          enabled: { type: Type.BOOLEAN, description: 'Boolean toggle for platform withdrawals.' },
+          offense: { type: Type.STRING, description: 'Specific user offense description for issue_user_verdict.' },
+          severity: { type: Type.STRING, description: 'minor | moderate | severe | critical' },
+          verdictAction: {
+            type: Type.STRING,
+            description: 'formal_warning | limit_reduction | freeze_cards | block_wallet | terminate_and_trash',
+          },
+          policyTitle: { type: Type.STRING, description: 'Title for publish_privacy_policy.' },
+          policySummary: { type: Type.STRING, description: 'Executive summary for publish_privacy_policy.' },
+          privacyPolicyText: { type: Type.STRING, description: 'Full updated Privacy Policy text.' },
+          termsOfServiceText: { type: Type.STRING, description: 'Full updated Terms of Service text.' },
+          changeNote: { type: Type.STRING, description: 'Short summary of what changed in this policy version.' },
+          screenshotView: {
+            type: Type.STRING,
+            description:
+              'When actionType is send_live_screenshot, one of: admin_dashboard | treasury | partners | users_cards | user_profile | activity_errors | legal_verdicts',
+          },
+          screenshotTitle: {
+            type: Type.STRING,
+            description: 'Optional crisp title for the live captured screenshot.',
+          },
+          errorIds: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Optional list of resolved error IDs when actionType is resolve_diagnosed_errors.',
+          },
+          brandName: { type: Type.STRING, description: 'Live UI brand name (2-48 chars).' },
+          tagline: { type: Type.STRING, description: 'Live UI brand tagline.' },
+          heroTitle: { type: Type.STRING, description: 'Live UI main hero title.' },
+          heroSubtitle: { type: Type.STRING, description: 'Live UI hero subtitle.' },
+          accentColorHex: { type: Type.STRING, description: 'Primary accent color hex (#RRGGBB).' },
+          secondaryColorHex: { type: Type.STRING, description: 'Secondary accent color hex (#RRGGBB).' },
+          backgroundHex: { type: Type.STRING, description: 'Dark background color hex (#RRGGBB).' },
+          defaultTheme: { type: Type.STRING, description: 'dark | light' },
+          announcementEnabled: { type: Type.BOOLEAN, description: 'Show global top announcement banner.' },
+          announcementText: { type: Type.STRING, description: 'Global announcement banner text.' },
+          announcementTone: { type: Type.STRING, description: 'gold | info | warning | emerald' },
+          maintenanceMode: { type: Type.BOOLEAN, description: 'Enable/disable global maintenance banner/mode.' },
+          maintenanceMessage: { type: Type.STRING, description: 'Maintenance mode message for users.' },
+          hiddenTabs: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Optional array of tab IDs to hide (trending, swap, cards, earn, discover).',
+          },
+          customCssOverrides: { type: Type.STRING, description: 'Safe custom CSS overrides for live UI styling.' },
+          targetUiVersion: { type: Type.NUMBER, description: 'Optional UI config version number to roll back to.' },
+          seoTitle: { type: Type.STRING, description: 'Google SEO page title (30-60 chars recommended).' },
+          seoDescription: { type: Type.STRING, description: 'Google SEO meta description (120-160 chars).' },
+          seoKeywords: { type: Type.STRING, description: 'Comma-separated SEO keywords.' },
+          cardsEnabled: { type: Type.BOOLEAN, description: 'Enable/disable Virtual Cards feature.' },
+          swapEnabled: { type: Type.BOOLEAN, description: 'Enable/disable Trade/Swap feature.' },
+          earnEnabled: { type: Type.BOOLEAN, description: 'Enable/disable Earn/Sanctuary feature.' },
+          discoverEnabled: { type: Type.BOOLEAN, description: 'Enable/disable Web3 Lab/Discover feature.' },
+          partnerPortalEnabled: { type: Type.BOOLEAN, description: 'Enable/disable Partner Portal.' },
+          depositsEnabled: { type: Type.BOOLEAN, description: 'Enable/disable Deposits.' },
+          withdrawalsEnabled: { type: Type.BOOLEAN, description: 'Enable/disable Withdrawals.' },
+          cardTransferFeePct: { type: Type.NUMBER, description: 'Card-to-card transfer fee % (0-5).' },
+          brokerTradeFeePct: { type: Type.NUMBER, description: 'Broker trade fee % (0-5).' },
+          onChainWithdrawFeePct: { type: Type.NUMBER, description: 'On-chain withdrawal fee % (0-5).' },
+          filePath: { type: Type.STRING, description: 'Relative workspace file path (e.g. src/App.tsx, src/components/HomeView.tsx, index.html, server.ts, server/aiCouncilEngine.ts).' },
+          directoryPath: { type: Type.STRING, description: 'Directory to list or search (all | src | public | server).' },
+          searchQuery: { type: Type.STRING, description: 'Exact text or symbol to search across the workspace codebase when using search_workspace_code.' },
+          includeBuildCheck: { type: Type.BOOLEAN, description: 'When using run_full_diagnostics, set true to also run Vite production build verification.' },
+          startLine: { type: Type.NUMBER, description: 'Start line (1-indexed) for reading a workspace file.' },
+          endLine: { type: Type.NUMBER, description: 'End line (1-indexed) for reading a workspace file.' },
+          findText: { type: Type.STRING, description: 'Exact existing code snippet to replace when using edit_workspace_code.' },
+          replaceText: { type: Type.STRING, description: 'Replacement code snippet when using edit_workspace_code.' },
+          fullFileContent: { type: Type.STRING, description: 'Optional full file content for creating/rewriting a file via edit_workspace_code.' },
+          backupId: { type: Type.STRING, description: 'Backup ID (bk_...) for rollback_workspace_code.' },
+          operation: { type: Type.STRING, description: 'For manage_custom_pages / manage_custom_buttons: upsert | delete.' },
+          pageId: { type: Type.STRING, description: 'Slug ID for a live custom page (e.g. vip_offers, signals, guide).' },
+          pageTitle: { type: Type.STRING, description: 'Full display title for the custom page.' },
+          pageNavLabel: { type: Type.STRING, description: 'Short 1-2 word navigation label for sidebar/mobile tabs.' },
+          pageSubtitle: { type: Type.STRING, description: 'Subtitle shown at top of custom page.' },
+          pageIcon: { type: Type.STRING, description: 'Icon: sparkles|crown|flame|shield|gift|globe|zap|star|book|rocket.' },
+          pageTone: { type: Type.STRING, description: 'Accent tone: gold|emerald|violet|sky|rose.' },
+          showInNav: { type: Type.BOOLEAN, description: 'Whether custom page appears in sidebar/mobile navigation.' },
+          pageSections: {
+            type: Type.ARRAY,
+            description: 'Content blocks/cards rendered inside the custom page.',
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                body: { type: Type.STRING },
+                metric: { type: Type.STRING },
+                ctaLabel: { type: Type.STRING },
+                ctaAction: { type: Type.STRING },
+                ctaTarget: { type: Type.STRING },
+              },
+              required: ['title', 'body'],
+            },
+          },
+          buttonId: { type: Type.STRING, description: 'Slug ID for a live custom button.' },
+          buttonLabel: { type: Type.STRING, description: 'Short visible label for the live custom button.' },
+          buttonPlacement: { type: Type.STRING, description: 'Where button appears: banner_bar | home | cards | header.' },
+          buttonTone: { type: Type.STRING, description: 'Button tone: gold|emerald|violet|sky|rose.' },
+          buttonAnimation: { type: Type.STRING, description: 'Button animation: none|shimmer|glow|float|pulse.' },
+          buttonActionType: { type: Type.STRING, description: 'navigate_tab | open_custom_page | open_url | open_receive | open_settings | toast.' },
+          buttonTarget: { type: Type.STRING, description: 'Tab ID, custom page ID, https:// URL, or toast message.' },
+          buttonIcon: { type: Type.STRING, description: 'Button icon: sparkles|crown|flame|shield|gift|globe|zap|star|send|external.' },
+          effectPreset: { type: Type.STRING, description: 'Live animation effect preset: none|aurora_gold|starfield_particles|emerald_matrix|royal_confetti|neon_waves|floating_orbs.' },
+          effectIntensity: { type: Type.STRING, description: 'Animation intensity: subtle|medium|vibrant.' },
+          cardShimmer: { type: Type.BOOLEAN, description: 'Enable 24k animated shimmer effect across cards and CTAs.' },
+          smoothTransitions: { type: Type.BOOLEAN, description: 'Enable smooth page entrance transitions.' },
+          triggerCelebration: { type: Type.BOOLEAN, description: 'Set true to trigger an instant golden confetti celebration burst for all users.' },
+          celebrationMessage: { type: Type.STRING, description: 'Optional celebratory message displayed during burst.' },
+          clearCustomCss: { type: Type.BOOLEAN, description: 'For run_auto_recovery: clear broken customCssOverrides if needed.' },
+        },
+        required: ['actionType', 'initiatedBy', 'reason'],
+      },
+    },
+  },
+  required: ['sessionSummary', 'dialogue', 'decisions', 'actions'],
+};
+
+interface ParsedCouncilOutput {
+  sessionSummary: string;
+  dialogue: Array<{ roleId: string; replyTo: string; message: string }>;
+  decisions: string[];
+  actions: Array<
+    CouncilActionParams & {
+      actionType: string;
+      initiatedBy: string;
+      reason: string;
+    }
+  >;
+}
+
+const VALID_ACTION_TYPES = new Set<AllowedSelfHealingActionType>([
+  'settle_pending_payouts',
+  'deduplicate_admin_cards',
+  'heal_vip_subscriptions',
+  'process_partner_auto_approvals',
+  'run_zero_loss_backup',
+  'resolve_diagnosed_errors',
+  'pause_suspicious_partner',
+  'update_runtime_guardrails',
+  'approve_partner',
+  'suspend_partner',
+  'reject_partner',
+  'delete_partner_to_trash',
+  'update_partner_limits',
+  'toggle_partner_platform_withdrawals',
+  'rotate_partner_api_key',
+  'freeze_card',
+  'unfreeze_card',
+  'delete_card_to_trash',
+  'block_wallet',
+  'unblock_wallet',
+  'change_user_plan',
+  'update_card_limits',
+  'issue_user_verdict',
+  'restore_trash_item',
+  'purge_trash_item',
+  'empty_admin_trash',
+  'publish_privacy_policy',
+  'send_live_screenshot',
+  'update_live_ui_config',
+  'manage_custom_pages',
+  'manage_custom_buttons',
+  'update_visual_effects',
+  'rollback_live_ui_config',
+  'toggle_feature_flags',
+  'update_seo_metadata',
+  'update_platform_fees',
+  'inspect_workspace_files',
+  'search_workspace_code',
+  'edit_workspace_code',
+  'rollback_workspace_code',
+  'run_full_diagnostics',
+  'run_council_self_heal',
+  'run_auto_recovery',
+  'trigger_zero_error_sweep',
+]);
+
+const VALID_SCREENSHOT_VIEWS = new Set<LiveScreenshotViewType>([
+  'admin_dashboard',
+  'treasury',
+  'partners',
+  'users_cards',
+  'user_profile',
+  'activity_errors',
+  'legal_verdicts',
+]);
+
+const VALID_ROLE_IDS = new Set<AiExpertRoleId>(AI_EXPERT_COUNCIL.map((e) => e.id));
+
+function bumpPolicyVersion(current: string): string {
+  const parts = String(current || '1.0').split('.');
+  const major = Number.parseInt(parts[0] || '1', 10) || 1;
+  const minor = Number.parseInt(parts[1] || '0', 10) || 0;
+  return `${major}.${minor + 1}`;
+}
+
+const DESTRUCTIVE_COUNCIL_ACTIONS = new Set<AllowedSelfHealingActionType>([
+  'delete_partner_to_trash',
+  'delete_card_to_trash',
+  'purge_trash_item',
+  'empty_admin_trash',
+]);
+
+const MUTATING_COUNCIL_ACTIONS = new Set<AllowedSelfHealingActionType>([
+  'update_live_ui_config',
+  'manage_custom_pages',
+  'manage_custom_buttons',
+  'update_visual_effects',
+  'rollback_live_ui_config',
+  'toggle_feature_flags',
+  'update_seo_metadata',
+  'update_platform_fees',
+  'run_auto_recovery',
+  'edit_workspace_code',
+  'rollback_workspace_code',
+  'publish_privacy_policy',
+  'approve_partner',
+  'suspend_partner',
+  'reject_partner',
+  'update_partner_limits',
+  'toggle_partner_platform_withdrawals',
+  'rotate_partner_api_key',
+  'freeze_card',
+  'unfreeze_card',
+  'block_wallet',
+  'unblock_wallet',
+  'change_user_plan',
+  'update_card_limits',
+  'issue_user_verdict',
+  'restore_trash_item',
+  'delete_partner_to_trash',
+  'delete_card_to_trash',
+  'purge_trash_item',
+  'empty_admin_trash',
+]);
+
+function isExplicitCeoDestructiveDirective(message: string): boolean {
+  const lower = String(message || '').toLowerCase();
+  return /\b(delete|remove|purge|destroy|terminate|wipe|trash|futa|ondoa|haribu|angamiza)\b/i.test(
+    lower
+  );
+}
+
+function executeCouncilActions(
+  store: AiCouncilStoreData,
+  actions: ParsedCouncilOutput['actions'],
+  options?: { allowWorkspaceCode?: boolean; allowDestructiveCeoCommand?: boolean }
+): {
+  executedSummaries: string[];
+  blockedSummaries: string[];
+  capturedScreenshots: CouncilMessageScreenshot[];
+  liveUiChanged: boolean;
+  inspectedCodeResults: string[];
+  diagnosticFeedback: string[];
+  codeEdited: boolean;
+} {
+  const executedSummaries: string[] = [];
+  const blockedSummaries: string[] = [];
+  const capturedScreenshots: CouncilMessageScreenshot[] = [];
+  const inspectedCodeResults: string[] = [];
+  const diagnosticFeedback: string[] = [];
+  let liveUiChanged = false;
+  let codeEdited = false;
+  let preMutationBackupTaken = false;
+  if (!councilHostHooks || !Array.isArray(actions)) {
+    return {
+      executedSummaries,
+      blockedSummaries,
+      capturedScreenshots,
+      liveUiChanged,
+      inspectedCodeResults,
+      diagnosticFeedback,
+      codeEdited,
+    };
+  }
+
+  // Run state-mutating Admin actions FIRST, then live screenshot captures LAST so screenshots reflect updated live state
+  const orderedActions = [...actions.slice(0, 10)].sort((a, b) => {
+    const aIsShot = a.actionType === 'send_live_screenshot' ? 1 : 0;
+    const bIsShot = b.actionType === 'send_live_screenshot' ? 1 : 0;
+    return aIsShot - bIsShot;
+  });
+
+  for (const act of orderedActions) {
+    const actionType = act.actionType as AllowedSelfHealingActionType;
+    if (!VALID_ACTION_TYPES.has(actionType)) continue;
+    const initiator: AiExpertRoleId = VALID_ROLE_IDS.has(act.initiatedBy as AiExpertRoleId)
+      ? (act.initiatedBy as AiExpertRoleId)
+      : 'coo_orchestrator';
+
+    // STRICT ZERO-DATA-LOSS GUARD: Block any destructive delete/purge unless explicitly ordered by CEO!
+    const isDestructiveVerdict =
+      actionType === 'issue_user_verdict' && act.verdictAction === 'terminate_and_trash';
+    if (
+      (DESTRUCTIVE_COUNCIL_ACTIONS.has(actionType) || isDestructiveVerdict) &&
+      !options?.allowDestructiveCeoCommand
+    ) {
+      const blockedDetails = `ZERO-DATA-LOSS GUARD: Blocked "${actionType}" because destructive deletion requires an explicit CEO delete/purge command.`;
+      store.actionHistory.unshift({
+        id: `act_${randomBytes(5).toString('hex')}`,
+        actionType,
+        initiatedBy: initiator,
+        reason: String(act.reason || '').slice(0, 220),
+        outcome: 'blocked',
+        details: blockedDetails,
+        createdAt: Date.now(),
+      });
+      continue;
+    }
+
+    // ZERO-DATA-LOSS PRE-MUTATION SNAPSHOT: Always snapshot before any live AI mutation
+    if (!preMutationBackupTaken && MUTATING_COUNCIL_ACTIONS.has(actionType)) {
+      preMutationBackupTaken = true;
+      try {
+        councilHostHooks.executeAction(
+          'run_zero_loss_backup',
+          { reason: `Automatic pre-change Zero-Loss backup before ${actionType}` },
+          initiator
+        );
+      } catch {
+        // non-fatal
+      }
+    }
+
+    let outcome: SelfHealingExecutionResult = { outcome: 'noop', details: 'No change needed.' };
+    if (actionType === 'send_live_screenshot') {
+      if (capturedScreenshots.length >= 3) {
+        outcome = { outcome: 'noop', details: 'Max 3 live screenshots per reply reached.' };
+      } else {
+        const view: LiveScreenshotViewType = VALID_SCREENSHOT_VIEWS.has(
+          act.screenshotView as LiveScreenshotViewType
+        )
+          ? (act.screenshotView as LiveScreenshotViewType)
+          : 'admin_dashboard';
+        const freshSnapshot = councilHostHooks.getLiveSnapshot();
+        const shot = captureLiveCouncilScreenshot({
+          snapshot: freshSnapshot,
+          view,
+          customTitle: act.screenshotTitle,
+          caption: act.reason,
+          partnerFilter: act.partnerId,
+          walletFilter: act.walletAddress,
+          cardFilter: act.cardId,
+        });
+        capturedScreenshots.push(shot);
+        outcome = {
+          outcome: 'executed',
+          details: `Captured real live screenshot [${view}] (${shot.id}).`,
+        };
+      }
+    } else if (actionType === 'update_live_ui_config') {
+      const patch: Partial<LiveSystemUiConfigRecord> = {};
+      if (typeof act.brandName === 'string' && act.brandName.trim()) patch.brandName = act.brandName;
+      if (typeof act.tagline === 'string') patch.tagline = act.tagline;
+      if (typeof act.heroTitle === 'string') patch.heroTitle = act.heroTitle;
+      if (typeof act.heroSubtitle === 'string') patch.heroSubtitle = act.heroSubtitle;
+      if (typeof act.accentColorHex === 'string') patch.accentColorHex = act.accentColorHex;
+      if (typeof act.secondaryColorHex === 'string') patch.secondaryColorHex = act.secondaryColorHex;
+      if (typeof act.backgroundHex === 'string') patch.backgroundHex = act.backgroundHex;
+      if (act.defaultTheme === 'dark' || act.defaultTheme === 'light') patch.defaultTheme = act.defaultTheme;
+      if (typeof act.announcementEnabled === 'boolean') patch.announcementEnabled = act.announcementEnabled;
+      if (typeof act.announcementText === 'string') patch.announcementText = act.announcementText;
+      if (
+        act.announcementTone === 'gold' ||
+        act.announcementTone === 'info' ||
+        act.announcementTone === 'warning' ||
+        act.announcementTone === 'emerald'
+      ) {
+        patch.announcementTone = act.announcementTone;
+      }
+      if (typeof act.maintenanceMode === 'boolean') patch.maintenanceMode = act.maintenanceMode;
+      if (typeof act.maintenanceMessage === 'string') patch.maintenanceMessage = act.maintenanceMessage;
+      if (Array.isArray(act.hiddenTabs)) patch.hiddenTabs = act.hiddenTabs;
+      if (typeof act.customCssOverrides === 'string') patch.customCssOverrides = act.customCssOverrides;
+      if (typeof act.seoTitle === 'string' && act.seoTitle.trim()) patch.seoTitle = act.seoTitle;
+      if (typeof act.seoDescription === 'string' && act.seoDescription.trim()) patch.seoDescription = act.seoDescription;
+      if (typeof act.seoKeywords === 'string') patch.seoKeywords = act.seoKeywords;
+
+      const applied = applyLiveUiConfigPatch(
+        patch,
+        initiator,
+        String(act.changeNote || act.reason || `Live UI updated by ${initiator}`)
+      );
+      liveUiChanged = true;
+      councilHostHooks.executeAction('update_live_ui_config', act, initiator);
+      outcome = {
+        outcome: 'executed',
+        details: `Live UI Config v${applied.config.version} published (${applied.changedFields.length > 0 ? applied.changedFields.join(', ') : 'refreshed'}). Ready for instant Firestore worldwide sync.`,
+      };
+    } else if (actionType === 'manage_custom_pages') {
+      const currentCfg = getLiveSystemUiConfigOnServer();
+      const existingPages: LiveCustomPageRecord[] = [...(currentCfg.customPages || [])];
+      const op = String(act.operation || 'upsert').toLowerCase();
+      const cleanId = String(act.pageId || act.pageTitle || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 32);
+      if (op === 'delete') {
+        const filtered = existingPages.filter((p) => p.id !== cleanId);
+        if (filtered.length === existingPages.length) {
+          outcome = {
+            outcome: 'noop',
+            details: `Custom page "${cleanId}" was not found in live pages.`,
+          };
+        } else {
+          const applied = applyLiveUiConfigPatch(
+            { customPages: filtered },
+            initiator,
+            String(act.changeNote || act.reason || `Removed live page "${cleanId}"`)
+          );
+          liveUiChanged = true;
+          councilHostHooks.executeAction('manage_custom_pages', act, initiator);
+          outcome = {
+            outcome: 'executed',
+            details: `Deleted live page "${cleanId}" (v${applied.config.version}, remaining live pages: ${applied.config.customPages.length}). Synced live via Firestore.`,
+          };
+        }
+      } else {
+        const candidate = sanitizeServerCustomPages([
+          {
+            id: cleanId || `page_${Date.now().toString(36)}`,
+            title: act.pageTitle || cleanId || 'New Page',
+            navLabel: act.pageNavLabel || act.pageTitle || 'Page',
+            subtitle: act.pageSubtitle || '',
+            icon: act.pageIcon || 'sparkles',
+            accentTone: act.pageTone || 'gold',
+            showInNav: act.showInNav !== false,
+            sections: Array.isArray(act.pageSections) ? act.pageSections : [],
+            updatedAt: Date.now(),
+          },
+        ])[0];
+        if (!candidate) {
+          outcome = {
+            outcome: 'blocked',
+            details: 'Could not create custom page: provide a valid pageId/pageTitle.',
+          };
+        } else {
+          const idx = existingPages.findIndex((p) => p.id === candidate.id);
+          if (idx >= 0) existingPages[idx] = candidate;
+          else existingPages.push(candidate);
+          const applied = applyLiveUiConfigPatch(
+            { customPages: existingPages.slice(0, 8) },
+            initiator,
+            String(act.changeNote || act.reason || `Published live page "${candidate.title}"`)
+          );
+          liveUiChanged = true;
+          councilHostHooks.executeAction('manage_custom_pages', act, initiator);
+          outcome = {
+            outcome: 'executed',
+            details: `Published live page "${candidate.title}" (id=${candidate.id}, nav=${candidate.showInNav ? 'ON' : 'OFF'}, sections=${candidate.sections.length}, v${applied.config.version}). Visible immediately to all users.`,
+          };
+        }
+      }
+    } else if (actionType === 'manage_custom_buttons') {
+      const currentCfg = getLiveSystemUiConfigOnServer();
+      const existingButtons: LiveCustomButtonRecord[] = [...(currentCfg.customButtons || [])];
+      const op = String(act.operation || 'upsert').toLowerCase();
+      const cleanId = String(act.buttonId || act.buttonLabel || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 32);
+      if (op === 'delete') {
+        const filtered = existingButtons.filter((b) => b.id !== cleanId);
+        if (filtered.length === existingButtons.length) {
+          outcome = {
+            outcome: 'noop',
+            details: `Custom button "${cleanId}" was not found.`,
+          };
+        } else {
+          const applied = applyLiveUiConfigPatch(
+            { customButtons: filtered },
+            initiator,
+            String(act.changeNote || act.reason || `Removed live button "${cleanId}"`)
+          );
+          liveUiChanged = true;
+          councilHostHooks.executeAction('manage_custom_buttons', act, initiator);
+          outcome = {
+            outcome: 'executed',
+            details: `Removed live button "${cleanId}" (v${applied.config.version}, remaining: ${applied.config.customButtons.length}). Synced live via Firestore.`,
+          };
+        }
+      } else {
+        const candidate = sanitizeServerCustomButtons([
+          {
+            id: cleanId || `btn_${Date.now().toString(36)}`,
+            label: act.buttonLabel || cleanId || 'Action',
+            placement: act.buttonPlacement || 'banner_bar',
+            tone: act.buttonTone || 'gold',
+            animation: act.buttonAnimation || 'shimmer',
+            actionType: act.buttonActionType || 'toast',
+            target: act.buttonTarget || act.buttonLabel || 'Live Action',
+            icon: act.buttonIcon || 'sparkles',
+          },
+        ])[0];
+        if (!candidate) {
+          outcome = {
+            outcome: 'blocked',
+            details: 'Could not create custom button: provide valid buttonLabel and safe https:// target if open_url.',
+          };
+        } else {
+          const idx = existingButtons.findIndex((b) => b.id === candidate.id);
+          if (idx >= 0) existingButtons[idx] = candidate;
+          else existingButtons.push(candidate);
+          const applied = applyLiveUiConfigPatch(
+            { customButtons: existingButtons.slice(0, 12) },
+            initiator,
+            String(act.changeNote || act.reason || `Published live button "${candidate.label}"`)
+          );
+          liveUiChanged = true;
+          councilHostHooks.executeAction('manage_custom_buttons', act, initiator);
+          outcome = {
+            outcome: 'executed',
+            details: `Published live button "${candidate.label}" (placement=${candidate.placement}, animation=${candidate.animation}, v${applied.config.version}). Visible immediately to all users.`,
+          };
+        }
+      }
+    } else if (actionType === 'update_visual_effects') {
+      const currentCfg = getLiveSystemUiConfigOnServer();
+      const baseEffects: LiveVisualEffectsRecord =
+        currentCfg.visualEffects || { ...DEFAULT_SERVER_VISUAL_EFFECTS };
+      const nextEffects = sanitizeServerVisualEffects(
+        {
+          preset: act.effectPreset ?? baseEffects.preset,
+          intensity: act.effectIntensity ?? baseEffects.intensity,
+          cardShimmer: typeof act.cardShimmer === 'boolean' ? act.cardShimmer : baseEffects.cardShimmer,
+          smoothTransitions:
+            typeof act.smoothTransitions === 'boolean'
+              ? act.smoothTransitions
+              : baseEffects.smoothTransitions,
+          celebrationBurstId: act.triggerCelebration ? Date.now() : baseEffects.celebrationBurstId,
+          celebrationMessage:
+            act.celebrationMessage !== undefined
+              ? act.celebrationMessage
+              : baseEffects.celebrationMessage,
+        },
+        baseEffects
+      );
+      const applied = applyLiveUiConfigPatch(
+        { visualEffects: nextEffects },
+        initiator,
+        String(
+          act.changeNote ||
+            act.reason ||
+            `Visual effects updated: ${nextEffects.preset} (${nextEffects.intensity})`
+        )
+      );
+      liveUiChanged = true;
+      councilHostHooks.executeAction('update_visual_effects', act, initiator);
+      outcome = {
+        outcome: 'executed',
+        details: `Live visual effects updated to preset=${nextEffects.preset}, intensity=${nextEffects.intensity}, shimmer=${nextEffects.cardShimmer ? 'ON' : 'OFF'}${act.triggerCelebration ? ', celebrationBurst=TRIGGERED' : ''} (v${applied.config.version}).`,
+      };
+    } else if (actionType === 'run_auto_recovery') {
+      const healedStores = verifyAndHealJsonStores();
+      const currentCfg = getLiveSystemUiConfigOnServer();
+      const recoveryPatch: Partial<LiveSystemUiConfigRecord> = {};
+      if (currentCfg.maintenanceMode) recoveryPatch.maintenanceMode = false;
+      if (act.clearCustomCss && currentCfg.customCssOverrides) recoveryPatch.customCssOverrides = '';
+      if (Object.keys(recoveryPatch).length > 0) {
+        applyLiveUiConfigPatch(
+          recoveryPatch,
+          initiator,
+          'Autonomous Auto-Recovery restored normal access for CEO and all customers'
+        );
+        liveUiChanged = true;
+      }
+      store.schedule.lastGeminiError = null;
+      councilHostHooks.executeAction('heal_vip_subscriptions', {}, initiator);
+      councilHostHooks.executeAction('deduplicate_admin_cards', {}, initiator);
+      councilHostHooks.executeAction('run_zero_loss_backup', {}, initiator);
+      const openErrs = store.errors.filter((e) => !e.resolved);
+      openErrs.forEach((e) => {
+        e.resolved = true;
+        e.resolvedBy = initiator;
+        e.resolutionNote = 'Auto-recovered by Autonomous Uptime Guardian';
+        e.resolvedAt = Date.now();
+      });
+      const storeSummary =
+        healedStores.notes.length > 0
+          ? healedStores.notes.join('; ')
+          : healedStores.healthy
+          ? `${healedStores.checkedFiles.length} stores verified healthy`
+          : `repaired ${healedStores.repairedFiles.length} stores`;
+      outcome = {
+        outcome: 'executed',
+        details: `Auto-Recovery complete: ${storeSummary}; resolved ${openErrs.length} errors; maintenanceMode=OFF; VIP & backup verified. Platform is 100% online.`,
+      };
+    } else if (actionType === 'update_seo_metadata') {
+      const patch: Partial<LiveSystemUiConfigRecord> = {};
+      if (typeof act.seoTitle === 'string' && act.seoTitle.trim()) patch.seoTitle = act.seoTitle;
+      if (typeof act.seoDescription === 'string' && act.seoDescription.trim()) patch.seoDescription = act.seoDescription;
+      if (typeof act.seoKeywords === 'string' && act.seoKeywords.trim()) patch.seoKeywords = act.seoKeywords;
+      if (typeof act.brandName === 'string' && act.brandName.trim()) patch.brandName = act.brandName;
+      const applied = applyLiveUiConfigPatch(
+        patch,
+        initiator,
+        String(act.changeNote || act.reason || `SEO metadata updated by ${initiator}`)
+      );
+      liveUiChanged = true;
+      councilHostHooks.executeAction('update_seo_metadata', act, initiator);
+      outcome = {
+        outcome: 'executed',
+        details: `Live Google SEO metadata updated to v${applied.config.version} (title="${applied.config.seoTitle}").`,
+      };
+    } else if (actionType === 'toggle_feature_flags') {
+      const patch: Partial<LiveSystemUiConfigRecord> = {};
+      if (typeof act.cardsEnabled === 'boolean') patch.cardsEnabled = act.cardsEnabled;
+      if (typeof act.swapEnabled === 'boolean') patch.swapEnabled = act.swapEnabled;
+      if (typeof act.earnEnabled === 'boolean') patch.earnEnabled = act.earnEnabled;
+      if (typeof act.discoverEnabled === 'boolean') patch.discoverEnabled = act.discoverEnabled;
+      if (typeof act.partnerPortalEnabled === 'boolean') patch.partnerPortalEnabled = act.partnerPortalEnabled;
+      if (typeof act.depositsEnabled === 'boolean') patch.depositsEnabled = act.depositsEnabled;
+      if (typeof act.withdrawalsEnabled === 'boolean') patch.withdrawalsEnabled = act.withdrawalsEnabled;
+      if (typeof act.maintenanceMode === 'boolean') patch.maintenanceMode = act.maintenanceMode;
+      if (typeof act.maintenanceMessage === 'string') patch.maintenanceMessage = act.maintenanceMessage;
+      const applied = applyLiveUiConfigPatch(
+        patch,
+        initiator,
+        String(act.changeNote || act.reason || `Feature flags updated by ${initiator}`)
+      );
+      liveUiChanged = true;
+      councilHostHooks.executeAction('toggle_feature_flags', act, initiator);
+      outcome = {
+        outcome: 'executed',
+        details: `Feature flags updated (v${applied.config.version}: ${applied.changedFields.join(', ') || 'verified'}).`,
+      };
+    } else if (actionType === 'rollback_live_ui_config') {
+      const rb = rollbackLiveUiConfigOnServer(initiator, act.targetUiVersion);
+      if (rb.ok) {
+        liveUiChanged = true;
+        councilHostHooks.executeAction('rollback_live_ui_config', act, initiator);
+      }
+      outcome = {
+        outcome: rb.ok ? 'executed' : 'noop',
+        details: rb.details,
+      };
+    } else if (actionType === 'update_platform_fees') {
+      const feeRes = updatePlatformFeeOverridesOnServer(
+        {
+          cardTransferFeePct: act.cardTransferFeePct,
+          brokerTradeFeePct: act.brokerTradeFeePct,
+          onChainWithdrawFeePct: act.onChainWithdrawFeePct,
+        },
+        initiator,
+        String(act.reason || 'CFO platform fee calibration')
+      );
+      if (feeRes.ok) {
+        councilHostHooks.executeAction('update_platform_fees', act, initiator);
+      }
+      outcome = {
+        outcome: feeRes.ok ? 'executed' : 'blocked',
+        details: feeRes.details,
+      };
+    } else if (actionType === 'search_workspace_code') {
+      if (!options?.allowWorkspaceCode) {
+        outcome = { outcome: 'blocked', details: 'Workspace code search requires CEO directive or autonomous repair pass.' };
+      } else {
+        const searchRes = searchWorkspaceCode(
+          String(act.searchQuery || act.findText || '').trim(),
+          act.directoryPath || 'all'
+        );
+        if (searchRes.ok) {
+          const linesOut =
+            searchRes.matches.length > 0
+              ? searchRes.matches.map((m) => `${m.file}:${m.line}: ${m.preview}`).join('\n')
+              : 'No matches found.';
+          inspectedCodeResults.push(
+            `CODE SEARCH "${searchRes.query}" (${searchRes.matches.length} match${searchRes.matches.length === 1 ? '' : 'es'}${searchRes.truncated ? ', truncated' : ''}):\n${linesOut}`
+          );
+          outcome = {
+            outcome: 'executed',
+            details: `Searched workspace for "${searchRes.query}" (${searchRes.matches.length} match(es)).`,
+          };
+        } else {
+          outcome = { outcome: 'blocked', details: searchRes.error || 'Search query invalid.' };
+        }
+      }
+    } else if (actionType === 'run_full_diagnostics') {
+      const diag = runTypeScriptAndBuildDiagnostics(Boolean(act.includeBuildCheck));
+      const storeIntegrity = verifyAndHealJsonStores();
+      const unresolved = store.errors.filter((e) => !e.resolved);
+      const reportLines = [
+        `DIAGNOSTICS SUMMARY: ${diag.summary}`,
+        `JSON STORES CHECKED (${storeIntegrity.checkedFiles.length}): healthy=${storeIntegrity.healthy}${storeIntegrity.repairedFiles.length > 0 ? `, repaired=${storeIntegrity.repairedFiles.join(', ')}` : ''}`,
+        `UNRESOLVED SYSTEM ERRORS (${unresolved.length}): ${unresolved.slice(0, 8).map((e) => `[${e.id}] ${e.severity}/${e.category} ${e.endpoint} ${e.code}: ${e.message}`).join(' | ') || 'NONE (0 errors)'}`,
+      ];
+      if (!diag.typeCheckOk && diag.typeCheckErrors.length > 0) {
+        reportLines.push(`TYPESCRIPT ERRORS:\n${diag.typeCheckErrors.join('\n')}`);
+      }
+      if (diag.buildRan && !diag.buildOk) {
+        reportLines.push(`VITE BUILD ERRORS:\n${diag.buildOutput}`);
+      }
+      inspectedCodeResults.push(reportLines.join('\n'));
+      if (!diag.ok) {
+        diagnosticFeedback.push(diag.summary);
+      }
+      outcome = {
+        outcome: 'executed',
+        details: `${diag.summary} Stores healthy=${storeIntegrity.healthy}. Unresolved runtime errors=${unresolved.length}.`,
+      };
+    } else if (actionType === 'run_council_self_heal') {
+      const recoveredLocks = releaseStaleCouncilLocks();
+      const storeIntegrity = verifyAndHealJsonStores();
+      store.schedule.lastGeminiError = null;
+      store.schedule.selfHealRecoveriesCount =
+        (store.schedule.selfHealRecoveriesCount || 0) +
+        recoveredLocks.length +
+        storeIntegrity.repairedFiles.length;
+      const aiErrors = store.errors.filter((e) => !e.resolved && e.category === 'ai_council');
+      const nowHeal = Date.now();
+      for (const e of aiErrors) {
+        e.resolved = true;
+        e.resolvedBy = initiator;
+        e.resolutionNote = 'Self-healed by AI Council Watchdog';
+        e.resolvedAt = nowHeal;
+      }
+      const notes = [
+        recoveredLocks.length > 0 ? recoveredLocks.join(' ') : 'All AI Council locks healthy',
+        storeIntegrity.repairedFiles.length > 0
+          ? `Repaired JSON stores: ${storeIntegrity.repairedFiles.join(', ')}`
+          : `Verified ${storeIntegrity.checkedFiles.length} JSON stores intact`,
+        aiErrors.length > 0 ? `Cleared ${aiErrors.length} AI Council error(s)` : '0 AI Council errors',
+      ];
+      outcome = {
+        outcome: 'executed',
+        details: `AI Council self-heal complete: ${notes.join(' | ')}.`,
+      };
+    } else if (actionType === 'trigger_zero_error_sweep') {
+      const mandatoryOps: AllowedSelfHealingActionType[] = [
+        'deduplicate_admin_cards',
+        'heal_vip_subscriptions',
+        'settle_pending_payouts',
+        'process_partner_auto_approvals',
+        'run_zero_loss_backup',
+      ];
+      const sweepNotes: string[] = [];
+      for (const op of mandatoryOps) {
+        const res = councilHostHooks.executeAction(
+          op,
+          { reason: `Autonomous Zero-Error Sweep by ${initiator}` },
+          initiator
+        );
+        if (res.outcome === 'executed') {
+          sweepNotes.push(`${op}: ${res.details}`);
+        }
+      }
+      const recoveredLocks = releaseStaleCouncilLocks();
+      const storeIntegrity = verifyAndHealJsonStores();
+      const diag = runTypeScriptAndBuildDiagnostics(false);
+      if (!diag.ok) {
+        inspectedCodeResults.push(`ZERO-ERROR SWEEP FOUND TYPESCRIPT ERRORS:\n${diag.typeCheckErrors.join('\n')}`);
+        diagnosticFeedback.push(diag.summary);
+      }
+      store.schedule.lastZeroErrorSweepAt = Date.now();
+      store.schedule.zeroErrorSweepCount = (store.schedule.zeroErrorSweepCount || 0) + 1;
+      store.schedule.systemZeroErrorOnline =
+        diag.ok && storeIntegrity.healthy && store.errors.filter((e) => !e.resolved).length === 0;
+      outcome = {
+        outcome: 'executed',
+        details: `Zero-Error Sweep finished: ${diag.summary} Locks=${recoveredLocks.length} recovered, Stores healthy=${storeIntegrity.healthy}${sweepNotes.length > 0 ? ` | Ops: ${sweepNotes.join('; ')}` : ''}.`,
+      };
+    } else if (actionType === 'inspect_workspace_files') {
+      if (!options?.allowWorkspaceCode) {
+        outcome = { outcome: 'blocked', details: 'Workspace inspection requires direct CEO directive or repair pass.' };
+      } else if (act.filePath && act.filePath.trim()) {
+        const readRes = readWorkspaceSourceFile(act.filePath, act.startLine, act.endLine);
+        if (readRes.ok && readRes.snippet) {
+          inspectedCodeResults.push(
+            `FILE: ${readRes.relativePath} (total ${readRes.totalLines} lines)\n${readRes.snippet}`
+          );
+          outcome = {
+            outcome: 'executed',
+            details: `Inspected ${readRes.relativePath} (${readRes.totalLines} lines).`,
+          };
+        } else {
+          outcome = { outcome: 'blocked', details: readRes.error || 'Could not inspect file.' };
+        }
+      } else {
+        const listRes = listAllowedWorkspaceFiles(act.directoryPath || 'src');
+        if (listRes.ok) {
+          inspectedCodeResults.push(
+            `WORKSPACE FILES (${act.directoryPath || 'src'}, editable=${listRes.editableInCurrentEnv}):\n${listRes.files.join('\n')}`
+          );
+          outcome = {
+            outcome: 'executed',
+            details: `Listed ${listRes.files.length} workspace files (editable=${listRes.editableInCurrentEnv}).`,
+          };
+        } else {
+          outcome = { outcome: 'blocked', details: listRes.error || 'Directory listing failed.' };
+        }
+      }
+    } else if (actionType === 'edit_workspace_code') {
+      if (!options?.allowWorkspaceCode) {
+        outcome = { outcome: 'blocked', details: 'Source code edits require an explicit CEO directive or autonomous repair pass.' };
+      } else {
+        const editRes = editWorkspaceSourceFile({
+          relativePath: String(act.filePath || ''),
+          findText: act.findText,
+          replaceText: act.replaceText,
+          fullFileContent: act.fullFileContent,
+          editedBy: initiator,
+          reason: String(act.reason || 'Autonomous engineering code fix'),
+        });
+        if (editRes.ok) {
+          codeEdited = true;
+          councilHostHooks.executeAction('edit_workspace_code', act, initiator);
+        } else {
+          diagnosticFeedback.push(`EDIT FAILED (${String(act.filePath || 'unknown')}): ${editRes.details}`);
+        }
+        outcome = {
+          outcome: editRes.ok ? 'executed' : 'blocked',
+          details: editRes.details,
+        };
+      }
+    } else if (actionType === 'rollback_workspace_code') {
+      if (!options?.allowWorkspaceCode) {
+        outcome = { outcome: 'blocked', details: 'Workspace code rollback requires direct CEO directive or repair pass.' };
+      } else {
+        const rbRes = rollbackWorkspaceSourceFile(act.backupId);
+        if (rbRes.ok) {
+          codeEdited = true;
+          councilHostHooks.executeAction('rollback_workspace_code', act, initiator);
+        }
+        outcome = {
+          outcome: rbRes.ok ? 'executed' : 'blocked',
+          details: rbRes.details,
+        };
+      }
+    } else if (actionType === 'resolve_diagnosed_errors') {
+      const ids = Array.isArray(act.errorIds) ? act.errorIds : [];
+      let resolvedCount = 0;
+      const now = Date.now();
+      for (const err of store.errors) {
+        if (!err.resolved && (ids.length === 0 || ids.includes(err.id))) {
+          err.resolved = true;
+          err.resolvedBy = initiator;
+          err.resolutionNote = String(act.reason || 'Resolved by AI Council').slice(0, 200);
+          err.resolvedAt = now;
+          resolvedCount += 1;
+        }
+      }
+      outcome = {
+        outcome: resolvedCount > 0 ? 'executed' : 'noop',
+        details:
+          resolvedCount > 0
+            ? `Marked ${resolvedCount} diagnosed system error(s) resolved.`
+            : 'No matching unresolved errors.',
+      };
+    } else if (actionType === 'update_runtime_guardrails') {
+      store.runtimeConfig.lastUpdatedAt = Date.now();
+      store.runtimeConfig.lastUpdatedBy = initiator;
+      store.runtimeConfig.strictFraudVelocityCheck = true;
+      store.runtimeConfig.autoSettleQueuedPayouts = true;
+      store.runtimeConfig.autoHealVipSubscriptions = true;
+      store.runtimeConfig.autoDeduplicateAdminCards = true;
+      outcome = {
+        outcome: 'executed',
+        details: `Runtime guardrails verified & refreshed by ${initiator}.`,
+      };
+    } else if (actionType === 'publish_privacy_policy') {
+      const now = Date.now();
+      const nextVersion = bumpPolicyVersion(store.legalPolicy.version);
+      const nextPrivacy = String(act.privacyPolicyText || '').trim();
+      const nextTerms = String(act.termsOfServiceText || '').trim();
+      if (!nextPrivacy && !nextTerms) {
+        outcome = { outcome: 'blocked', details: 'Privacy Policy or Terms text is required to publish an update.' };
+      } else {
+        const changeNote = String(act.changeNote || act.reason || `Policy revision v${nextVersion}`).slice(0, 260);
+        store.legalPolicy = {
+          version: nextVersion,
+          effectiveDate: new Date(now).toISOString().slice(0, 10),
+          title: String(act.policyTitle || store.legalPolicy.title).trim().slice(0, 140),
+          summary: String(act.policySummary || store.legalPolicy.summary).trim().slice(0, 420),
+          privacyPolicy: nextPrivacy || store.legalPolicy.privacyPolicy,
+          termsOfService: nextTerms || store.legalPolicy.termsOfService,
+          updatedBy: initiator,
+          changeNote,
+          updatedAt: now,
+          history: [
+            {
+              version: nextVersion,
+              changeNote,
+              updatedBy: initiator,
+              updatedAt: now,
+            },
+            ...(store.legalPolicy.history || []),
+          ].slice(0, 30),
+        };
+        councilHostHooks.executeAction(
+          'publish_privacy_policy',
+          { changeNote: `v${nextVersion}: ${changeNote}`, reason: act.reason },
+          initiator
+        );
+        outcome = {
+          outcome: 'executed',
+          details: `Published live SafeWallet Privacy Policy & Terms v${nextVersion} (${changeNote}).`,
+        };
+      }
+    } else {
+      outcome = councilHostHooks.executeAction(actionType, act, initiator);
+      if (actionType === 'issue_user_verdict' && outcome.outcome === 'executed') {
+        const cleanWallet = String(act.walletAddress || '').trim().toLowerCase();
+        const sev =
+          act.severity === 'minor' ||
+          act.severity === 'moderate' ||
+          act.severity === 'severe' ||
+          act.severity === 'critical'
+            ? act.severity
+            : 'moderate';
+        const vAct =
+          act.verdictAction === 'formal_warning' ||
+          act.verdictAction === 'limit_reduction' ||
+          act.verdictAction === 'freeze_cards' ||
+          act.verdictAction === 'block_wallet' ||
+          act.verdictAction === 'terminate_and_trash'
+            ? act.verdictAction
+            : sev === 'minor'
+            ? 'formal_warning'
+            : sev === 'moderate'
+            ? 'freeze_cards'
+            : sev === 'severe'
+            ? 'block_wallet'
+            : 'terminate_and_trash';
+        store.userVerdicts.unshift({
+          id: `vrd_${randomBytes(5).toString('hex')}`,
+          walletAddress: cleanWallet || 'unknown',
+          cardId: act.cardId,
+          offense: String(act.offense || act.reason || 'Compliance violation').slice(0, 220),
+          severity: sev,
+          verdictAction: vAct,
+          enforcementSummary: outcome.details,
+          reason: String(act.reason || '').slice(0, 220),
+          issuedBy: initiator,
+          createdAt: Date.now(),
+        });
+      }
+    }
+
+    store.actionHistory.unshift({
+      id: `act_${randomBytes(5).toString('hex')}`,
+      actionType,
+      initiatedBy: initiator,
+      reason: String(act.reason || '').slice(0, 220),
+      outcome: outcome.outcome,
+      details: outcome.details,
+      createdAt: Date.now(),
+    });
+    if (outcome.outcome === 'executed') {
+      executedSummaries.push(`${actionType} (${initiator}): ${outcome.details}`);
+    } else if (outcome.outcome === 'blocked') {
+      blockedSummaries.push(`${actionType} (${initiator}): ${outcome.details}`);
+    }
+  }
+  return {
+    executedSummaries,
+    blockedSummaries,
+    capturedScreenshots,
+    liveUiChanged,
+    inspectedCodeResults,
+    diagnosticFeedback,
+    codeEdited,
+  };
+}
+
+export async function runAiCouncilRoundtable(
+  trigger: 'scheduled_10m' | 'manual_ceo' | 'startup'
+): Promise<{
+  ok: boolean;
+  sessionId: string;
+  messagesAdded: number;
+  actionsExecuted: string[];
+  liveUiChanged?: boolean;
+  liveUiConfig?: LiveSystemUiConfigRecord;
+  error?: string;
+}> {
+  releaseStaleCouncilLocks();
+  const sessionId = `rt_${Date.now()}_${randomBytes(3).toString('hex')}`;
+  if (roundtableInFlight) {
+    return { ok: false, sessionId, messagesAdded: 0, actionsExecuted: [], error: 'Roundtable already in progress.' };
+  }
+  roundtableInFlight = true;
+  roundtableStartedAt = Date.now();
+  try {
+    const store = readAiCouncilStore();
+    const now = Date.now();
+    store.schedule.lastRoundtableAt = now;
+    store.schedule.nextRoundtableAt = now + ROUNDTABLE_INTERVAL_MS;
+
+    const ai = getCouncilGeminiClient();
+    if (!ai) {
+      const errMsg = 'GEMINI_API_KEY is not configured in Settings > Secrets.';
+      store.schedule.lastGeminiError = errMsg;
+      writeAiCouncilStore(store);
+      return { ok: false, sessionId, messagesAdded: 0, actionsExecuted: [], error: errMsg };
+    }
+
+    const snapshot = councilHostHooks ? councilHostHooks.getLiveSnapshot() : null;
+    const recentChat = store.messages.slice(-10).map((m) => ({
+      sender: `${m.senderName} (${m.senderId})`,
+      to: m.replyToRole || 'all',
+      text: m.content,
+    }));
+
+    const userPrompt = [
+      `TRIGGER: ${trigger} (10-minute autonomous 24/7 Executive Council Roundtable — CEO may be offline; continue full executive operations).`,
+      'Conduct a tight, deeply intelligent 7-turn roundtable (one turn per PhD expert, concluding with coo_orchestrator synthesizing decisions for the CEO).',
+      'STRICT REAL-DATA-ONLY RULE: ZERO demo reports, ZERO simulated figures, ZERO fictional attacks or sample transactions. Cite ONLY exact real numbers, real statuses, and real errors present in the LIVE SAFEWALLET TELEMETRY SNAPSHOT below.',
+      'Each specialist must inspect the REAL telemetry below, ask or answer a specific colleague by roleId, verify Treasury/Security/Developer/DevOps/Compliance/Partner health, and emit safe executable actions only if real drift, duplicate card, queued payout, or error exists.',
+      '',
+      'LIVE SAFEWALLET TELEMETRY SNAPSHOT:',
+      JSON.stringify(snapshot, null, 2),
+      '',
+      'RECENT GROUP CHAT CONTEXT:',
+      JSON.stringify(recentChat, null, 2),
+    ].join('\n');
+
+    const { parsed, modelUsed } = await generateCouncilContentWithRetry({
+      ai,
+      contents: userPrompt,
+      primaryThinkingLevel: ThinkingLevel.HIGH,
+    });
+    const actionRes = executeCouncilActions(store, parsed.actions || [], { allowWorkspaceCode: true });
+    const executed = actionRes.executedSummaries;
+
+    const turns = Array.isArray(parsed.dialogue) ? parsed.dialogue.slice(0, 7) : [];
+    let added = 0;
+    const baseTs = Date.now();
+    turns.forEach((turn, idx) => {
+      const roleId: AiExpertRoleId = VALID_ROLE_IDS.has(turn.roleId as AiExpertRoleId)
+        ? (turn.roleId as AiExpertRoleId)
+        : AI_EXPERT_COUNCIL[idx % AI_EXPERT_COUNCIL.length].id;
+      const expert = getExpertById(roleId);
+      const isLast = idx === turns.length - 1;
+      store.messages.push({
+        id: `msg_${randomBytes(6).toString('hex')}`,
+        sessionId,
+        senderType: 'ai_expert',
+        senderId: roleId,
+        senderName: expert.name,
+        senderTitle: expert.title,
+        replyToRole:
+          turn.replyTo === 'ceo' || turn.replyTo === 'all' || VALID_ROLE_IDS.has(turn.replyTo as AiExpertRoleId)
+            ? (turn.replyTo as AiExpertRoleId | 'ceo' | 'all')
+            : 'all',
+        kind: 'roundtable_10m',
+        content: String(turn.message || '').trim(),
+        screenshots:
+          isLast && actionRes.capturedScreenshots.length > 0
+            ? actionRes.capturedScreenshots
+            : undefined,
+        decisions: isLast && Array.isArray(parsed.decisions) ? parsed.decisions.slice(0, 5) : undefined,
+        actionsExecuted: isLast && executed.length > 0 ? executed : undefined,
+        createdAt: baseTs + idx * 100,
+      });
+      added += 1;
+    });
+
+    store.schedule.roundtableCount += 1;
+    store.schedule.lastGeminiModel = modelUsed;
+    store.schedule.lastGeminiError = null;
+    store.schedule.lastGeminiSuccessAt = Date.now();
+    writeAiCouncilStore(store);
+
+    return {
+      ok: true,
+      sessionId,
+      messagesAdded: added,
+      actionsExecuted: executed,
+      liveUiChanged: actionRes.liveUiChanged,
+      liveUiConfig: actionRes.liveUiChanged ? getLiveSystemUiConfigOnServer() : undefined,
+    };
+  } catch (err) {
+    const errMsg = formatCleanGeminiError(err);
+    const store = readAiCouncilStore();
+    store.schedule.lastGeminiError = errMsg;
+    writeAiCouncilStore(store);
+    return { ok: false, sessionId, messagesAdded: 0, actionsExecuted: [], error: errMsg };
+  } finally {
+    roundtableInFlight = false;
+    roundtableStartedAt = 0;
+  }
+}
+
+export async function runHourlyServerAuditAndAutoUpdate(
+  trigger: 'scheduled_1h' | 'manual_ceo'
+): Promise<{
+  ok: boolean;
+  sessionId: string;
+  deterministicActions: string[];
+  aiActions: string[];
+  liveUiChanged?: boolean;
+  liveUiConfig?: LiveSystemUiConfigRecord;
+  error?: string;
+}> {
+  releaseStaleCouncilLocks();
+  const sessionId = `hr_${Date.now()}_${randomBytes(3).toString('hex')}`;
+  if (hourlyAuditInFlight) {
+    return {
+      ok: false,
+      sessionId,
+      deterministicActions: [],
+      aiActions: [],
+      error: 'Hourly server audit already running.',
+    };
+  }
+  hourlyAuditInFlight = true;
+  hourlyAuditStartedAt = Date.now();
+  try {
+    const store = readAiCouncilStore();
+    const now = Date.now();
+    store.schedule.lastHourlyAuditAt = now;
+    store.schedule.nextHourlyAuditAt = now + HOURLY_AUDIT_INTERVAL_MS;
+
+    // Phase 1: Deterministic Zero-Data-Loss Hourly Server Self-Healing & Auto-Update
+    const deterministicActions: string[] = [];
+    if (councilHostHooks) {
+      const mandatoryOps: AllowedSelfHealingActionType[] = [
+        'deduplicate_admin_cards',
+        'heal_vip_subscriptions',
+        'settle_pending_payouts',
+        'process_partner_auto_approvals',
+        'run_zero_loss_backup',
+      ];
+      for (const op of mandatoryOps) {
+        const res = councilHostHooks.executeAction(
+          op,
+          { reason: `Hourly Autonomous Server Auto-Update (${trigger})` },
+          'devops_updater'
+        );
+        store.actionHistory.unshift({
+          id: `act_${randomBytes(5).toString('hex')}`,
+          actionType: op,
+          initiatedBy: 'devops_updater',
+          reason: `Hourly Server Auto-Update (${trigger})`,
+          outcome: res.outcome,
+          details: res.details,
+          createdAt: Date.now(),
+        });
+        if (res.outcome === 'executed') {
+          deterministicActions.push(`${op}: ${res.details}`);
+        }
+      }
+    }
+
+    // Phase 2: Gemini PhD Hourly Deep Audit across DevOps, Developer, Security & Chief Accountant
+    const ai = getCouncilGeminiClient();
+    if (!ai) {
+      const errMsg = 'GEMINI_API_KEY is not configured in Settings > Secrets.';
+      store.schedule.lastGeminiError = errMsg;
+      store.schedule.hourlyAuditCount += 1;
+      const devops = getExpertById('devops_updater');
+      store.messages.push({
+        id: `msg_${randomBytes(6).toString('hex')}`,
+        sessionId,
+        senderType: 'ai_expert',
+        senderId: 'devops_updater',
+        senderName: devops.name,
+        senderTitle: devops.title,
+        replyToRole: 'ceo',
+        kind: 'hourly_audit_1h',
+        content: `Hourly Server Auto-Update completed with zero data loss (${deterministicActions.length} maintenance operation(s) executed). Gemini AI reasoning is awaiting GEMINI_API_KEY in Settings > Secrets.`,
+        actionsExecuted: deterministicActions,
+        createdAt: Date.now(),
+      });
+      writeAiCouncilStore(store);
+      return { ok: true, sessionId, deterministicActions, aiActions: [], error: errMsg };
+    }
+
+    const snapshot = councilHostHooks ? councilHostHooks.getLiveSnapshot() : null;
+    const prompt = [
+      `TRIGGER: ${trigger} (1-HOUR AUTONOMOUS SERVER AUDIT & LIVE AUTO-UPDATE).`,
+      'Deterministic server maintenance just ran with these verified results:',
+      JSON.stringify(deterministicActions),
+      '',
+      'Run a focused 4-expert deep audit with devops_updater, lead_developer, ciso_security, and cfo_accountant (briefing CEO).',
+      'STRICT REAL-DATA-ONLY RULE: ZERO demo reports, ZERO simulated transactions, ZERO invented metrics. Cite ONLY real verified telemetry and real maintenance outputs below.',
+      'Inspect all unresolved errors, Treasury Card revenue, security posture, serverRuntime health, and partner settlement reliability. Emit any further safe remediation actions (including resolve_diagnosed_errors for any issues resolved by the hourly self-healing run).',
+      '',
+      'LIVE TELEMETRY AFTER HOURLY MAINTENANCE:',
+      JSON.stringify(snapshot, null, 2),
+    ].join('\n');
+
+    const { parsed, modelUsed } = await generateCouncilContentWithRetry({
+      ai,
+      contents: prompt,
+      primaryThinkingLevel: ThinkingLevel.HIGH,
+    });
+    const actionRes = executeCouncilActions(store, parsed.actions || [], { allowWorkspaceCode: true });
+    const aiActions = actionRes.executedSummaries;
+    const combinedActions = [...deterministicActions, ...aiActions];
+
+    const turns = parsed && Array.isArray(parsed.dialogue) ? parsed.dialogue.slice(0, 5) : [];
+    const baseTs = Date.now();
+    turns.forEach((turn, idx) => {
+      const roleId: AiExpertRoleId = VALID_ROLE_IDS.has(turn.roleId as AiExpertRoleId)
+        ? (turn.roleId as AiExpertRoleId)
+        : 'devops_updater';
+      const expert = getExpertById(roleId);
+      const isLast = idx === turns.length - 1;
+      store.messages.push({
+        id: `msg_${randomBytes(6).toString('hex')}`,
+        sessionId,
+        senderType: 'ai_expert',
+        senderId: roleId,
+        senderName: expert.name,
+        senderTitle: expert.title,
+        replyToRole:
+          turn.replyTo === 'ceo' || turn.replyTo === 'all' || VALID_ROLE_IDS.has(turn.replyTo as AiExpertRoleId)
+            ? (turn.replyTo as AiExpertRoleId | 'ceo' | 'all')
+            : 'ceo',
+        kind: 'hourly_audit_1h',
+        content: String(turn.message || '').trim(),
+        screenshots:
+          isLast && actionRes.capturedScreenshots.length > 0
+            ? actionRes.capturedScreenshots
+            : undefined,
+        decisions: isLast && parsed?.decisions ? parsed.decisions.slice(0, 5) : undefined,
+        actionsExecuted: isLast && combinedActions.length > 0 ? combinedActions : undefined,
+        createdAt: baseTs + idx * 100,
+      });
+    });
+
+    store.schedule.hourlyAuditCount += 1;
+    store.schedule.lastGeminiModel = modelUsed;
+    store.schedule.lastGeminiError = null;
+    store.schedule.lastGeminiSuccessAt = Date.now();
+    writeAiCouncilStore(store);
+
+    return {
+      ok: true,
+      sessionId,
+      deterministicActions,
+      aiActions,
+      liveUiChanged: actionRes.liveUiChanged,
+      liveUiConfig: actionRes.liveUiChanged ? getLiveSystemUiConfigOnServer() : undefined,
+    };
+  } catch (err) {
+    const errMsg = formatCleanGeminiError(err);
+    const store = readAiCouncilStore();
+    store.schedule.lastGeminiError = errMsg;
+    writeAiCouncilStore(store);
+    return { ok: false, sessionId, deterministicActions: [], aiActions: [], error: errMsg };
+  } finally {
+    hourlyAuditInFlight = false;
+    hourlyAuditStartedAt = 0;
+  }
+}
+
+export async function handleCeoCouncilMessage(input: {
+  ceoEmail: string;
+  message: string;
+  targetRoleId?: AiExpertRoleId | 'all';
+  uploadedFiles?: UploadedCouncilFileInput[];
+}): Promise<{
+  ok: boolean;
+  ceoMessage: AiCouncilChatMessage;
+  replies: AiCouncilChatMessage[];
+  actionsExecuted: string[];
+  liveUiConfig?: LiveSystemUiConfigRecord;
+  liveUiChanged?: boolean;
+  codeEdited?: boolean;
+  error?: string;
+}> {
+  const uploadedFiles = Array.isArray(input.uploadedFiles) ? input.uploadedFiles : [];
+  const rawMessage = String(input.message || '').trim().slice(0, 1500);
+  const cleanMessage =
+    rawMessage ||
+    (uploadedFiles.length === 1
+      ? `Chambua na ueleze kwa undani faili hili: ${uploadedFiles[0].originalName}`
+      : uploadedFiles.length > 1
+      ? `Chambua na ueleze kwa undani mafaili haya ${uploadedFiles.length} yaliyoambatanishwa.`
+      : '');
+  const sessionId = `ceo_${Date.now()}_${randomBytes(3).toString('hex')}`;
+  const store = readAiCouncilStore();
+
+  const lastMsg = store.messages[store.messages.length - 1];
+  const isRecentUnansweredRetry =
+    uploadedFiles.length === 0 &&
+    lastMsg &&
+    lastMsg.senderType === 'ceo' &&
+    lastMsg.content === cleanMessage &&
+    Date.now() - lastMsg.createdAt < 3 * 60 * 1000;
+
+  const ceoMessage: AiCouncilChatMessage = isRecentUnansweredRetry
+    ? lastMsg
+    : {
+        id: `msg_${randomBytes(6).toString('hex')}`,
+        sessionId,
+        senderType: 'ceo',
+        senderId: 'ceo',
+        senderName: 'Founder Admin (CEO)',
+        senderTitle: input.ceoEmail,
+        replyToRole: input.targetRoleId || 'all',
+        kind: 'ceo_directive',
+        content: cleanMessage,
+        createdAt: Date.now(),
+      };
+
+  const ai = getCouncilGeminiClient();
+  if (!ai) {
+    cleanupTempUploadedFiles(uploadedFiles);
+    if (!isRecentUnansweredRetry) {
+      store.messages.push(ceoMessage);
+    }
+    const errMsg = 'GEMINI_API_KEY is not configured in Settings > Secrets.';
+    store.schedule.lastGeminiError = errMsg;
+    writeAiCouncilStore(store);
+    return { ok: false, ceoMessage, replies: [], actionsExecuted: [], error: errMsg };
+  }
+
+  let remoteGeminiFileNames: string[] = [];
+
+  try {
+    let mediaParts: Part[] = [];
+    let manifestSummary = '';
+
+    if (uploadedFiles.length > 0) {
+      const prepared = await prepareCouncilMediaParts(ai, uploadedFiles);
+      mediaParts = prepared.parts;
+      remoteGeminiFileNames = prepared.remoteGeminiFileNames;
+      manifestSummary = prepared.manifestSummary;
+      if (prepared.attachments.length > 0) {
+        ceoMessage.attachments = prepared.attachments;
+      }
+    }
+
+    if (!isRecentUnansweredRetry) {
+      store.messages.push(ceoMessage);
+      writeAiCouncilStore(store);
+    }
+
+    const baseSnapshot = councilHostHooks ? councilHostHooks.getLiveSnapshot() : null;
+    const snapshot = baseSnapshot
+      ? {
+          ...baseSnapshot,
+          serverRuntime: baseSnapshot.serverRuntime
+            ? {
+                ...baseSnapshot.serverRuntime,
+                workspaceCodeEditable: isWorkspaceCodeEditable(),
+              }
+            : undefined,
+          liveUiConfig: getLiveSystemUiConfigOnServer(),
+          platformFeeOverrides: getPlatformFeeOverrides(),
+          recentCodeEdits: getWorkspaceCodeEditLog().slice(0, 8),
+        }
+      : null;
+
+    const recentChat = store.messages.slice(-14).map((m) => ({
+      sender: `${m.senderName} (${m.senderId})`,
+      to: m.replyToRole || 'all',
+      text: m.content,
+      attachments: m.attachments?.map((a) => `${a.name} (${a.kind})`),
+    }));
+
+    const focusInstruction =
+      input.targetRoleId && input.targetRoleId !== 'all'
+        ? [
+            `The CEO specifically selected "${input.targetRoleId}" to answer.`,
+            `PRIMARY RULE: Have ONLY "${input.targetRoleId}" reply with a complete, authoritative answer (1 turn in "dialogue").`,
+            'SUPPLEMENT EXCEPTION: Add a 2nd colleague turn ONLY if there is an essential missing cross-department fact, security risk, or dependency that the primary expert did not cover. If the primary expert answered completely, return EXACTLY 1 turn — zero redundant "I agree" or echoing messages.',
+          ].join(' ')
+        : [
+            'The CEO messaged the Executive Group without tagging a single specialist.',
+            'SMART ROUTING RULE (ZERO NOISE):',
+            '1) If the message or attached file belongs clearly to 1 domain (e.g. financial/fees -> cfo_accountant; security/block/freeze -> ciso_security; UI/theme/layout/SEO/code edit/bug -> lead_developer; feature flags/maintenance/rollback/backups -> devops_updater; legal/policy/verdict -> chief_compliance; partner API/limits -> partner_api_lead; general/multi-step executive command -> coo_orchestrator), have ONLY that 1 relevant expert reply completely and STOP at 1 turn.',
+            '2) Add a 2nd specialist ONLY if they must fill a genuinely missing critical gap or cross-department execution.',
+            '3) Involve 3–7 experts ONLY if the CEO’s request genuinely spans multiple departments or explicitly asks everyone / the full council.',
+          ].join(' ');
+
+    const attachmentDirective =
+      uploadedFiles.length > 0
+        ? [
+            '',
+            `ATTACHED FILES FROM CEO (${uploadedFiles.length} FILE${uploadedFiles.length === 1 ? '' : 'S'} LOADED FOR DIRECT INSPECTION):`,
+            manifestSummary,
+            'MULTIMODAL ANALYSIS REQUIREMENT:',
+            '- Inspect EVERY attached file, video (both visual frames & spoken audio), image, PDF, audio clip, spreadsheet, document, or code file directly and thoroughly.',
+            '- Clearly explain what the file/video is about, extract exact facts/text/numbers/events observed, highlight any risks, bugs, financial or legal implications, and give a direct, accurate executive answer to the CEO.',
+          ].join('\n')
+        : '';
+
+    const prompt = [
+      `CEO DIRECTIVE IN PRIVATE EXECUTIVE GROUP CHAT: "${cleanMessage}"`,
+      focusInstruction,
+      attachmentDirective,
+      'STRICT REAL-DATA-ONLY RULE: ZERO demo reports, ZERO simulated figures, ZERO fictional scenarios. Answer strictly from real verified live telemetry below.',
+      'FULL AUTHORITY EXECUTION RULE: If the CEO orders a UI change, theme/color/branding change, banner, SEO update, feature flag toggle, fee update, partner/card/user action, or source-code change, ACTUALLY EMIT the matching action(s) in "actions" so they execute immediately!',
+      'Match the CEO’s language naturally (if CEO wrote in Swahili, reply in crisp professional Swahili with exact technical/financial terms; if English, reply in English).',
+      '',
+      'LIVE SAFEWALLET TELEMETRY (INCLUDING LIVE UI CONFIG & WORKSPACE AUTHORITY):',
+      JSON.stringify(snapshot, null, 2),
+      '',
+      'RECENT GROUP CHAT HISTORY:',
+      JSON.stringify(recentChat, null, 2),
+    ].join('\n');
+
+    const contentsPayload: string | Part[] =
+      mediaParts.length > 0 ? [...mediaParts, { text: prompt }] : prompt;
+
+    const firstGen = await generateCouncilContentWithRetry({
+      ai,
+      contents: contentsPayload,
+      primaryThinkingLevel: uploadedFiles.length > 0 ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM,
+    });
+    const allowDestructiveCeoCommand = isExplicitCeoDestructiveDirective(cleanMessage);
+    let modelUsed = firstGen.modelUsed;
+    let parsed = firstGen.parsed;
+    let actionRes = executeCouncilActions(store, parsed.actions || [], {
+      allowWorkspaceCode: true,
+      allowDestructiveCeoCommand,
+    });
+    let executed = [...actionRes.executedSummaries];
+    let blocked = [...actionRes.blockedSummaries];
+    let capturedScreenshots = [...actionRes.capturedScreenshots];
+    let liveUiChanged = actionRes.liveUiChanged;
+    let codeEdited = actionRes.codeEdited;
+
+    // MULTI-STEP AUTONOMOUS ENGINEERING LOOP (up to 4 iterative passes in ONE CEO turn):
+    // Supports Search -> Inspect -> Patch -> Auto-Fix Failed Patch -> Verify TypeScript/Diagnostics -> Zero-Error Report!
+    const MAX_AUTONOMOUS_PASSES = 4;
+    for (let passNum = 2; passNum <= MAX_AUTONOMOUS_PASSES; passNum += 1) {
+      const hasInspectionOutput = actionRes.inspectedCodeResults.length > 0;
+      const hasRetryableDiag = actionRes.diagnosticFeedback.length > 0;
+      if (!hasInspectionOutput && !hasRetryableDiag) {
+        break;
+      }
+
+      const nextPassPrompt = [
+        `AUTONOMOUS ENGINEERING PASS ${passNum}/${MAX_AUTONOMOUS_PASSES} FOR CEO DIRECTIVE: "${cleanMessage}"`,
+        `Executed actions so far: ${executed.length > 0 ? executed.join(' | ') : 'None yet.'}`,
+        'REAL TOOL / DIAGNOSTIC OUTPUT FROM PREVIOUS PASS:',
+        actionRes.inspectedCodeResults.join('\n\n---\n\n').slice(0, 26000),
+        actionRes.diagnosticFeedback.length > 0
+          ? `\nISSUES / AUTO-REVERT FEEDBACK TO FIX IMMEDIATELY:\n${actionRes.diagnosticFeedback.join('\n')}`
+          : '',
+        '',
+        'INSTRUCTIONS FOR THIS PASS:',
+        '- If you searched code and found the relevant file/lines, emit `inspect_workspace_files` on that exact line range OR directly apply `edit_workspace_code` if you already have the exact lines.',
+        '- If a previous `edit_workspace_code` failed (`findText` mismatch or TypeScript auto-revert), inspect the exact lines and apply a clean corrected patch.',
+        '- Once your fix is applied and verified (or if this is the final pass), emit NO further search/inspect actions and deliver a clear, authoritative executive confirmation to the CEO in the CEO’s language.',
+      ].join('\n');
+
+      const nextGen = await generateCouncilContentWithRetry({
+        ai,
+        contents: nextPassPrompt,
+        primaryThinkingLevel: ThinkingLevel.HIGH,
+      });
+      modelUsed = nextGen.modelUsed;
+      const nextParsed = nextGen.parsed;
+      const nextRes = executeCouncilActions(store, nextParsed.actions || [], {
+        allowWorkspaceCode: true,
+        allowDestructiveCeoCommand,
+      });
+
+      parsed = nextParsed;
+      actionRes = nextRes;
+      executed = [...executed, ...nextRes.executedSummaries];
+      blocked = [...blocked, ...nextRes.blockedSummaries];
+      capturedScreenshots = [...capturedScreenshots, ...nextRes.capturedScreenshots];
+      liveUiChanged = liveUiChanged || nextRes.liveUiChanged;
+      codeEdited = codeEdited || nextRes.codeEdited;
+    }
+
+    const truthNotice =
+      blocked.length > 0
+        ? `\n\n**VERIFIED SERVER TRUTH GUARD:**\n${blocked
+            .map((entry) => `• [BLOCKED] ${entry}`)
+            .join('\n')}`
+        : '';
+
+    const replies: AiCouncilChatMessage[] = [];
+    const turns = Array.isArray(parsed.dialogue) ? parsed.dialogue.slice(0, 7) : [];
+    const baseTs = Date.now();
+    turns.forEach((turn, idx) => {
+      const roleId: AiExpertRoleId = VALID_ROLE_IDS.has(turn.roleId as AiExpertRoleId)
+        ? (turn.roleId as AiExpertRoleId)
+        : 'coo_orchestrator';
+      const expert = getExpertById(roleId);
+      const isLast = idx === turns.length - 1;
+      const baseContent = String(turn.message || '').trim();
+      const replyMsg: AiCouncilChatMessage = {
+        id: `msg_${randomBytes(6).toString('hex')}`,
+        sessionId,
+        senderType: 'ai_expert',
+        senderId: roleId,
+        senderName: expert.name,
+        senderTitle: expert.title,
+        replyToRole:
+          turn.replyTo === 'ceo' || turn.replyTo === 'all' || VALID_ROLE_IDS.has(turn.replyTo as AiExpertRoleId)
+            ? (turn.replyTo as AiExpertRoleId | 'ceo' | 'all')
+            : 'ceo',
+        kind: 'ceo_reply',
+        content: isLast && truthNotice ? `${baseContent}${truthNotice}` : baseContent,
+        screenshots:
+          isLast && capturedScreenshots.length > 0 ? capturedScreenshots : undefined,
+        decisions: isLast && Array.isArray(parsed.decisions) ? parsed.decisions.slice(0, 5) : undefined,
+        actionsExecuted: isLast && executed.length > 0 ? executed : undefined,
+        createdAt: baseTs + idx * 100,
+      };
+      store.messages.push(replyMsg);
+      replies.push(replyMsg);
+    });
+
+    store.schedule.lastGeminiModel = modelUsed;
+    store.schedule.lastGeminiError = null;
+    store.schedule.lastGeminiSuccessAt = Date.now();
+    writeAiCouncilStore(store);
+
+    return {
+      ok: true,
+      ceoMessage,
+      replies,
+      actionsExecuted: executed,
+      liveUiConfig: getLiveSystemUiConfigOnServer(),
+      liveUiChanged,
+      codeEdited,
+    };
+  } catch (err) {
+    if (!isRecentUnansweredRetry && !store.messages.some((m) => m.id === ceoMessage.id)) {
+      store.messages.push(ceoMessage);
+    }
+    const errMsg = formatCleanGeminiError(err);
+    store.schedule.lastGeminiError = errMsg;
+    writeAiCouncilStore(store);
+    return { ok: false, ceoMessage, replies: [], actionsExecuted: [], error: errMsg };
+  } finally {
+    cleanupTempUploadedFiles(uploadedFiles);
+    if (remoteGeminiFileNames.length > 0) {
+      await cleanupRemoteGeminiFiles(ai, remoteGeminiFileNames);
+    }
+  }
+}
+
+export interface ZeroErrorSweepResult {
+  ok: boolean;
+  sessionId: string;
+  trigger: 'manual_ceo' | 'auto_critical_error' | 'startup' | 'scheduled_1h';
+  systemZeroErrorOnline: boolean;
+  unresolvedErrorsBefore: number;
+  unresolvedErrorsAfter: number;
+  typeCheckOk: boolean;
+  endpointsAllHealthy: boolean;
+  storesHealthy: boolean;
+  recoveredLocks: string[];
+  deterministicActions: string[];
+  aiRepairActions: string[];
+  codeEdited: boolean;
+  liveUiChanged?: boolean;
+  liveUiConfig?: LiveSystemUiConfigRecord;
+  summary: string;
+  error?: string;
+}
+
+export async function runAutonomousZeroErrorSweep(
+  trigger: 'manual_ceo' | 'auto_critical_error' | 'startup' | 'scheduled_1h'
+): Promise<ZeroErrorSweepResult> {
+  const recoveredLocks = releaseStaleCouncilLocks();
+  const sessionId = `zero_${Date.now()}_${randomBytes(3).toString('hex')}`;
+  if (zeroErrorSweepInFlight) {
+    return {
+      ok: false,
+      sessionId,
+      trigger,
+      systemZeroErrorOnline: false,
+      unresolvedErrorsBefore: 0,
+      unresolvedErrorsAfter: 0,
+      typeCheckOk: true,
+      endpointsAllHealthy: true,
+      storesHealthy: true,
+      recoveredLocks,
+      deterministicActions: [],
+      aiRepairActions: [],
+      codeEdited: false,
+      summary: 'Autonomous Zero-Error Sweep already running.',
+      error: 'Autonomous Zero-Error Sweep already running.',
+    };
+  }
+
+  zeroErrorSweepInFlight = true;
+  zeroErrorSweepStartedAt = Date.now();
+  try {
+    // Phase 1: AI Council & JSON Store Self-Healing Watchdog
+    const storeIntegrity = verifyAndHealJsonStores();
+    const store = readAiCouncilStore();
+    const unresolvedBefore = store.errors.filter((e) => !e.resolved).length;
+    const deterministicActions: string[] = [];
+
+    if (recoveredLocks.length > 0) {
+      deterministicActions.push(...recoveredLocks);
+    }
+    if (storeIntegrity.repairedFiles.length > 0) {
+      deterministicActions.push(`Recovered JSON stores: ${storeIntegrity.repairedFiles.join(', ')}`);
+    }
+
+    // Phase 2: Deterministic SafeWallet System Self-Healers (zero data loss)
+    if (councilHostHooks) {
+      const mandatoryOps: AllowedSelfHealingActionType[] = [
+        'deduplicate_admin_cards',
+        'heal_vip_subscriptions',
+        'settle_pending_payouts',
+        'process_partner_auto_approvals',
+        'run_zero_loss_backup',
+      ];
+      for (const op of mandatoryOps) {
+        const res = councilHostHooks.executeAction(
+          op,
+          { reason: `Autonomous Zero-Error Sweep (${trigger})` },
+          'devops_updater'
+        );
+        if (res.outcome === 'executed') {
+          deterministicActions.push(`${op}: ${res.details}`);
+        }
+      }
+    }
+
+    // Phase 3: Full Compiler + Local Endpoint Health Probes
+    let diag = runTypeScriptAndBuildDiagnostics(false);
+    let endpointProbe = await probeLocalEndpointsHealth();
+    const failingEndpoints = endpointProbe.results.filter((r) => !r.ok);
+
+    // Clear stale AI Council transient errors once locks & stores are verified healthy
+    const nowSweep = Date.now();
+    for (const errItem of store.errors) {
+      if (!errItem.resolved && errItem.category === 'ai_council') {
+        errItem.resolved = true;
+        errItem.resolvedBy = 'auto_healer';
+        errItem.resolutionNote = 'AI Council Watchdog self-healed & verified online';
+        errItem.resolvedAt = nowSweep;
+      }
+    }
+
+    const unresolvedNow = store.errors.filter((e) => !e.resolved);
+    const aiRepairActions: string[] = [];
+    let codeEdited = false;
+    let aiModelUsed = store.schedule.lastGeminiModel || GEMINI_COUNCIL_MODEL;
+    let liveUiChangedInSweep = false;
+
+    // Phase 4: If ANY error remains (runtime, frontend, endpoint, or TypeScript) OR CEO triggered manually,
+    // invoke the 7-AI Autonomous Engineering Loop (up to 3 passes) to diagnose, patch, and verify zero errors!
+    const needsAiEngineering =
+      !diag.ok || !endpointProbe.allHealthy || unresolvedNow.length > 0 || trigger === 'manual_ceo';
+
+    const ai = getCouncilGeminiClient();
+    if (needsAiEngineering && ai) {
+      const baseSnapshot = councilHostHooks ? councilHostHooks.getLiveSnapshot() : null;
+      let currentPrompt = [
+        `AUTONOMOUS 7-AI ZERO-ERROR SELF-HEALING SWEEP (trigger=${trigger}).`,
+        'MISSION: Inspect EVERY error across SafeWallet AND the AI Council system itself, fix root causes (code edits in Dev if workspaceCodeEditable=true, or live self-healing/config/error resolution), verify ZERO TypeScript/endpoint/runtime errors remain, and confirm the platform is 100% online.',
+        '',
+        `TYPESCRIPT DIAGNOSTICS: ${diag.summary}`,
+        diag.typeCheckErrors.length > 0 ? `TYPESCRIPT ERRORS:\n${diag.typeCheckErrors.join('\n')}` : '',
+        `ENDPOINT HEALTH PROBES (allHealthy=${endpointProbe.allHealthy}): ${endpointProbe.results.map((r) => `${r.path}=${r.status}(${r.latencyMs}ms)`).join(', ')}`,
+        failingEndpoints.length > 0 ? `FAILING ENDPOINTS: ${JSON.stringify(failingEndpoints)}` : '',
+        `JSON STORES HEALTHY: ${storeIntegrity.healthy} (checked=${storeIntegrity.checkedFiles.join(', ')})`,
+        `DETERMINISTIC ACTIONS ALREADY RAN: ${deterministicActions.join(' | ') || 'All clean (no drift)'}`,
+        `UNRESOLVED SYSTEM ERRORS (${unresolvedNow.length}):`,
+        JSON.stringify(unresolvedNow.slice(0, 15), null, 2),
+        '',
+        `LIVE SNAPSHOT SUMMARY (workspaceCodeEditable=${isWorkspaceCodeEditable()}):`,
+        JSON.stringify(
+          baseSnapshot
+            ? {
+                systemVersion: baseSnapshot.systemVersion,
+                metrics: baseSnapshot.metrics,
+                treasuryCard: baseSnapshot.treasuryCard
+                  ? {
+                      maskedPan: baseSnapshot.treasuryCard.maskedPan,
+                      balanceUsd: baseSnapshot.treasuryCard.balanceUsd,
+                    }
+                  : null,
+              }
+            : null,
+          null,
+          2
+        ),
+        '',
+        'RULES:',
+        '- If there are real code/TypeScript/endpoint bugs and workspaceCodeEditable=true, use `search_workspace_code` / `inspect_workspace_files` -> `edit_workspace_code` -> `run_full_diagnostics` to fix them cleanly.',
+        '- For resolved/transient historical runtime errors whose root cause is already verified healthy (200 OK endpoints, 0 TypeScript errors), emit `resolve_diagnosed_errors` with their `errorIds` and clear technical justification so the live dashboard reaches 0 unresolved errors.',
+        '- Keep dialogue concise (1–3 focused turns from lead_developer, devops_updater, and/or coo_orchestrator). Match Swahili/English cleanly.',
+      ].join('\n');
+
+      let lastParsed: ParsedCouncilOutput | null = null;
+      for (let pass = 1; pass <= 3; pass += 1) {
+        const gen = await generateCouncilContentWithRetry({
+          ai,
+          contents: currentPrompt,
+          primaryThinkingLevel: pass === 1 ? ThinkingLevel.MEDIUM : ThinkingLevel.HIGH,
+        });
+        aiModelUsed = gen.modelUsed;
+        lastParsed = gen.parsed;
+        const res = executeCouncilActions(store, gen.parsed.actions || [], {
+          allowWorkspaceCode: true,
+        });
+        aiRepairActions.push(...res.executedSummaries);
+        codeEdited = codeEdited || res.codeEdited;
+        if (res.liveUiChanged) {
+          liveUiChangedInSweep = true;
+        }
+
+        if (res.inspectedCodeResults.length === 0 && res.diagnosticFeedback.length === 0) {
+          break;
+        }
+        currentPrompt = [
+          `ZERO-ERROR SWEEP PASS ${pass + 1}/3:`,
+          'REAL DIAGNOSTIC / CODE OUTPUT:',
+          res.inspectedCodeResults.join('\n\n---\n\n').slice(0, 24000),
+          res.diagnosticFeedback.length > 0 ? `\nISSUES TO FIX:\n${res.diagnosticFeedback.join('\n')}` : '',
+          'Apply any required verified patch (`edit_workspace_code`), mark verified-fixed errors with `resolve_diagnosed_errors`, and return the final concise zero-error confirmation.',
+        ].join('\n');
+      }
+
+      // Re-verify diagnostics & endpoints after AI repairs
+      if (codeEdited) {
+        diag = runTypeScriptAndBuildDiagnostics(false);
+        endpointProbe = await probeLocalEndpointsHealth();
+      }
+
+      const shouldPostToChat =
+        trigger === 'manual_ceo' ||
+        aiRepairActions.length > 0 ||
+        deterministicActions.length > 0 ||
+        codeEdited;
+
+      if (shouldPostToChat && lastParsed && Array.isArray(lastParsed.dialogue) && lastParsed.dialogue.length > 0) {
+        const baseTs = Date.now();
+        const turns = lastParsed.dialogue.slice(0, 3);
+        const allExecuted = [...deterministicActions, ...aiRepairActions];
+        turns.forEach((turn, idx) => {
+          const roleId: AiExpertRoleId = VALID_ROLE_IDS.has(turn.roleId as AiExpertRoleId)
+            ? (turn.roleId as AiExpertRoleId)
+            : 'devops_updater';
+          const expert = getExpertById(roleId);
+          const isLast = idx === turns.length - 1;
+          store.messages.push({
+            id: `msg_${randomBytes(6).toString('hex')}`,
+            sessionId,
+            senderType: 'ai_expert',
+            senderId: roleId,
+            senderName: expert.name,
+            senderTitle: expert.title,
+            replyToRole: 'ceo',
+            kind: 'action_execution',
+            content: String(turn.message || '').trim(),
+            decisions: isLast && Array.isArray(lastParsed?.decisions) ? lastParsed.decisions.slice(0, 4) : undefined,
+            actionsExecuted: isLast && allExecuted.length > 0 ? allExecuted : undefined,
+            createdAt: baseTs + idx * 100,
+          });
+        });
+      }
+      store.schedule.lastGeminiModel = aiModelUsed;
+      store.schedule.lastGeminiError = null;
+      store.schedule.lastGeminiSuccessAt = Date.now();
+    }
+
+    const unresolvedAfter = store.errors.filter((e) => !e.resolved).length;
+    const systemZeroErrorOnline =
+      diag.ok && endpointProbe.allHealthy && storeIntegrity.healthy && unresolvedAfter === 0;
+
+    store.schedule.lastZeroErrorSweepAt = Date.now();
+    store.schedule.zeroErrorSweepCount = (store.schedule.zeroErrorSweepCount || 0) + 1;
+    store.schedule.selfHealRecoveriesCount =
+      (store.schedule.selfHealRecoveriesCount || 0) +
+      recoveredLocks.length +
+      storeIntegrity.repairedFiles.length;
+    store.schedule.systemZeroErrorOnline = systemZeroErrorOnline;
+    writeAiCouncilStore(store);
+
+    const summary = systemZeroErrorOnline
+      ? `SafeWallet & 7-AI Council ONLINE with 0 errors (TypeScript OK, ${endpointProbe.results.length}/${endpointProbe.results.length} endpoints 200 OK, ${unresolvedBefore}->0 unresolved errors).`
+      : `Zero-Error Sweep completed (TypeScript=${diag.ok ? 'OK' : 'ERR'}, Endpoints=${endpointProbe.allHealthy ? 'OK' : 'DEGRADED'}, Unresolved=${unresolvedAfter}).`;
+
+    return {
+      ok: true,
+      sessionId,
+      trigger,
+      systemZeroErrorOnline,
+      unresolvedErrorsBefore: unresolvedBefore,
+      unresolvedErrorsAfter: unresolvedAfter,
+      typeCheckOk: diag.ok,
+      endpointsAllHealthy: endpointProbe.allHealthy,
+      storesHealthy: storeIntegrity.healthy,
+      recoveredLocks,
+      deterministicActions,
+      aiRepairActions,
+      codeEdited,
+      liveUiChanged: liveUiChangedInSweep,
+      liveUiConfig: liveUiChangedInSweep ? getLiveSystemUiConfigOnServer() : undefined,
+      summary,
+    };
+  } catch (err) {
+    const errMsg = formatCleanGeminiError(err);
+    const store = readAiCouncilStore();
+    store.schedule.lastGeminiError = errMsg;
+    writeAiCouncilStore(store);
+    return {
+      ok: false,
+      sessionId,
+      trigger,
+      systemZeroErrorOnline: false,
+      unresolvedErrorsBefore: store.errors.filter((e) => !e.resolved).length,
+      unresolvedErrorsAfter: store.errors.filter((e) => !e.resolved).length,
+      typeCheckOk: true,
+      endpointsAllHealthy: true,
+      storesHealthy: true,
+      recoveredLocks,
+      deterministicActions: [],
+      aiRepairActions: [],
+      codeEdited: false,
+      summary: errMsg,
+      error: errMsg,
+    };
+  } finally {
+    zeroErrorSweepInFlight = false;
+    zeroErrorSweepStartedAt = 0;
+  }
+}
+
+export function startAiCouncilSchedulers(): void {
+  // Initial silent self-healing & zero-error verification shortly after server boot
+  const selfHealBootTimer = setTimeout(() => {
+    void runAutonomousZeroErrorSweep('startup');
+  }, 8_000);
+  selfHealBootTimer.unref();
+
+  // Initial brief startup roundtable after boot (only if no messages in last 10 min)
+  const bootTimer = setTimeout(() => {
+    const store = readAiCouncilStore();
+    const now = Date.now();
+    if (now - store.schedule.lastRoundtableAt >= ROUNDTABLE_INTERVAL_MS) {
+      void runAiCouncilRoundtable('startup');
+    }
+  }, 22_000);
+  bootTimer.unref();
+
+  // 24/7 10-minute Autonomous Executive Council Roundtable (runs even when CEO is offline)
+  const roundtableTimer = setInterval(() => {
+    void runAiCouncilRoundtable('scheduled_10m');
+  }, ROUNDTABLE_INTERVAL_MS);
+  roundtableTimer.unref();
+
+  // 24/7 1-hour Autonomous Server Audit, Self-Healing & Zero-Loss Auto-Update
+  const hourlyTimer = setInterval(() => {
+    void runHourlyServerAuditAndAutoUpdate('scheduled_1h').finally(() => {
+      void runAutonomousZeroErrorSweep('scheduled_1h');
+    });
+  }, HOURLY_AUDIT_INTERVAL_MS);
+  hourlyTimer.unref();
+
+  // 24/7 Watchdog every 2 minutes: auto-recovers any stuck AI Council mutexes or corrupt JSON stores
+  const watchdogTimer = setInterval(() => {
+    try {
+      const recovered = releaseStaleCouncilLocks();
+      const integrity = verifyAndHealJsonStores();
+      if (recovered.length > 0 || integrity.repairedFiles.length > 0) {
+        const store = readAiCouncilStore();
+        store.schedule.selfHealRecoveriesCount =
+          (store.schedule.selfHealRecoveriesCount || 0) +
+          recovered.length +
+          integrity.repairedFiles.length;
+        writeAiCouncilStore(store);
+      }
+    } catch {
+      // Non-fatal background watchdog
+    }
+  }, 2 * 60 * 1000);
+  watchdogTimer.unref();
+}

@@ -1,0 +1,1068 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened Global Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidCardNumberId(id) {
+      return id is string && id.size() == 16 && id.matches('^SW88[0-9]{12}$');
+    }
+
+    function isValidEvmAddress(addr) {
+      return addr is string && addr.size() == 42 && addr.matches('^0x[a-fA-F0-9]{40}$');
+    }
+
+    function isValidHexColor(hex) {
+      return hex is string && hex.size() == 7 && hex.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isValidHttpsUrl(url) {
+      return url is string && url.size() >= 10 && url.size() <= 200 && url.matches('^https://[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}(/.*)?$');
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'dranchief@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    // Entity 1: UserCardProfile validation blueprint
+    function isValidCardProfile(data, targetUserId) {
+      return data.keys().hasAll([
+          'uid',
+          'walletAddress',
+          'planTier',
+          'billingCycle',
+          'cardsCount',
+          'totalUsdBalance',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'walletAddress',
+          'planTier',
+          'billingCycle',
+          'planExpiresAt',
+          'cardsCount',
+          'totalUsdBalance',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.uid == targetUserId &&
+        (data.uid == request.auth.uid || isAdmin()) &&
+        isValidEvmAddress(data.walletAddress) &&
+        data.planTier is string &&
+        data.planTier.size() <= 24 &&
+        data.planTier in ['starter', 'pro_vip', 'premium_vip'] &&
+        data.billingCycle is string &&
+        data.billingCycle.size() <= 24 &&
+        data.billingCycle in ['free', 'monthly', 'yearly', 'founder'] &&
+        (!('planExpiresAt' in data) || (data.planExpiresAt is number && data.planExpiresAt >= 0)) &&
+        data.cardsCount is number && data.cardsCount >= 0 && data.cardsCount <= 20 &&
+        data.totalUsdBalance is number && data.totalUsdBalance >= 0 && data.totalUsdBalance <= 10000000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Entity 2: SafeWalletCardSnapshot validation blueprint
+    function isValidCardSnapshot(data, targetUserId, targetCardId) {
+      return data.keys().hasAll([
+          'cardId',
+          'ownerUid',
+          'ownerWallet',
+          'cardholderName',
+          'maskedPan',
+          'last4',
+          'planTier',
+          'theme',
+          'balanceUsd',
+          'frozen',
+          'dailyLimitUsd',
+          'monthlyLimitUsd',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'cardId',
+          'ownerUid',
+          'ownerWallet',
+          'cardholderName',
+          'cardNumber',
+          'maskedPan',
+          'last4',
+          'expiryMonth',
+          'expiryYear',
+          'planTier',
+          'theme',
+          'balanceUsd',
+          'frozen',
+          'dailyLimitUsd',
+          'monthlyLimitUsd',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.cardId) &&
+        data.cardId == targetCardId &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == targetUserId &&
+        (data.ownerUid == request.auth.uid || isAdmin()) &&
+        isValidEvmAddress(data.ownerWallet) &&
+        data.cardholderName is string && data.cardholderName.size() >= 2 && data.cardholderName.size() <= 40 &&
+        (!('cardNumber' in data) || isValidCardNumberId(data.cardNumber)) &&
+        data.maskedPan is string && data.maskedPan.size() >= 8 && data.maskedPan.size() <= 32 &&
+        data.last4 is string && data.last4.size() >= 4 && data.last4.size() <= 8 &&
+        (!('expiryMonth' in data) || (data.expiryMonth is string && data.expiryMonth.size() == 2 && data.expiryMonth.matches('^(0[1-9]|1[0-2])$'))) &&
+        (!('expiryYear' in data) || (data.expiryYear is string && data.expiryYear.size() == 2 && data.expiryYear.matches('^[0-9]{2}$'))) &&
+        data.planTier is string && data.planTier.size() <= 24 && data.planTier in ['starter', 'pro_vip', 'premium_vip'] &&
+        data.theme is string && data.theme.size() <= 32 && data.theme in ['obsidian_gold', 'emerald_sovereign', 'platinum_carbon', 'royal_amethyst'] &&
+        data.balanceUsd is number && data.balanceUsd >= 0 && data.balanceUsd <= 10000000 &&
+        data.frozen is bool &&
+        data.dailyLimitUsd is number && data.dailyLimitUsd >= 50 && data.dailyLimitUsd <= 100000 &&
+        data.monthlyLimitUsd is number && data.monthlyLimitUsd >= 50 && data.monthlyLimitUsd <= 500000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Entity 3: WithdrawalRecord validation blueprint
+    function isValidWithdrawal(data, targetUserId, targetWithdrawalId) {
+      return data.keys().hasAll([
+          'withdrawalId',
+          'ownerUid',
+          'tokenId',
+          'tokenSymbol',
+          'coinAmount',
+          'destinationAddress',
+          'chainId',
+          'feePct',
+          'feeUsd',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'withdrawalId',
+          'ownerUid',
+          'tokenId',
+          'tokenSymbol',
+          'coinAmount',
+          'destinationAddress',
+          'chainId',
+          'feePct',
+          'feeUsd',
+          'status',
+          'txHash',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.withdrawalId) &&
+        data.withdrawalId == targetWithdrawalId &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == targetUserId &&
+        (data.ownerUid == request.auth.uid || isAdmin()) &&
+        data.tokenId is string && data.tokenId.size() >= 2 && data.tokenId.size() <= 40 &&
+        data.tokenSymbol is string && data.tokenSymbol.size() >= 2 && data.tokenSymbol.size() <= 16 &&
+        data.coinAmount is number && data.coinAmount > 0 && data.coinAmount <= 1000000000 &&
+        isValidEvmAddress(data.destinationAddress) &&
+        data.chainId is string && data.chainId.size() >= 2 && data.chainId.size() <= 24 &&
+        data.feePct is number && data.feePct >= 0 && data.feePct <= 5 &&
+        data.feeUsd is number && data.feeUsd >= 0 && data.feeUsd <= 500000 &&
+        data.status is string && data.status.size() <= 32 && data.status in ['queued_for_treasury', 'broadcast_onchain', 'completed'] &&
+        (!('txHash' in data) || (data.txHash is string && data.txHash.size() <= 80)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Entity 4: CardDirectoryEntry validation blueprint (strictly non-PII routing)
+    function isValidCardDirectoryEntry(data, targetCardNumberId) {
+      return data.keys().hasAll([
+          'cardNumberId',
+          'cardId',
+          'ownerUid',
+          'ownerWallet',
+          'cardholderLabel',
+          'maskedPan',
+          'last4',
+          'planTier',
+          'theme',
+          'active',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'cardNumberId',
+          'cardId',
+          'ownerUid',
+          'ownerWallet',
+          'cardholderLabel',
+          'maskedPan',
+          'last4',
+          'planTier',
+          'theme',
+          'active',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidCardNumberId(data.cardNumberId) &&
+        data.cardNumberId == targetCardNumberId &&
+        isValidId(data.cardId) &&
+        isValidId(data.ownerUid) &&
+        (data.ownerUid == request.auth.uid || isAdmin()) &&
+        isValidEvmAddress(data.ownerWallet) &&
+        data.cardholderLabel is string && data.cardholderLabel.size() >= 2 && data.cardholderLabel.size() <= 40 &&
+        data.maskedPan is string && data.maskedPan.size() >= 8 && data.maskedPan.size() <= 32 &&
+        data.last4 is string && data.last4.size() >= 4 && data.last4.size() <= 8 &&
+        data.planTier is string && data.planTier.size() <= 24 && data.planTier in ['starter', 'pro_vip', 'premium_vip'] &&
+        data.theme is string && data.theme.size() <= 32 && data.theme in ['obsidian_gold', 'emerald_sovereign', 'platinum_carbon', 'royal_amethyst'] &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Entity 5: CardTransferRecord validation blueprint (immutable transfer receipt)
+    function isValidCardTransfer(data, targetTransferId) {
+      return data.keys().hasAll([
+          'transferId',
+          'fromUid',
+          'toUid',
+          'fromWallet',
+          'toWallet',
+          'fromCardId',
+          'fromCardLast4',
+          'toCardId',
+          'toCardNumber',
+          'toCardLast4',
+          'grossUsd',
+          'brokerFeePct',
+          'brokerFeeUsd',
+          'netReceivedUsd',
+          'status',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'transferId',
+          'fromUid',
+          'toUid',
+          'fromWallet',
+          'toWallet',
+          'fromCardId',
+          'fromCardLast4',
+          'toCardId',
+          'toCardNumber',
+          'toCardLast4',
+          'grossUsd',
+          'brokerFeePct',
+          'brokerFeeUsd',
+          'netReceivedUsd',
+          'note',
+          'status',
+          'createdAt'
+        ]) &&
+        isValidId(data.transferId) &&
+        data.transferId == targetTransferId &&
+        isValidId(data.fromUid) &&
+        isValidId(data.toUid) &&
+        isValidEvmAddress(data.fromWallet) &&
+        isValidEvmAddress(data.toWallet) &&
+        isValidId(data.fromCardId) &&
+        data.fromCardLast4 is string && data.fromCardLast4.size() >= 4 && data.fromCardLast4.size() <= 8 &&
+        isValidId(data.toCardId) &&
+        isValidCardNumberId(data.toCardNumber) &&
+        data.toCardLast4 is string && data.toCardLast4.size() >= 4 && data.toCardLast4.size() <= 8 &&
+        data.grossUsd is number && data.grossUsd > 0 && data.grossUsd <= 100000 &&
+        data.brokerFeePct is number && data.brokerFeePct >= 0 && data.brokerFeePct <= 5 &&
+        data.brokerFeeUsd is number && data.brokerFeeUsd >= 0 && data.brokerFeeUsd <= 5000 &&
+        data.netReceivedUsd is number && data.netReceivedUsd > 0 && data.netReceivedUsd <= data.grossUsd &&
+        (!('note' in data) || (data.note is string && data.note.size() <= 140)) &&
+        data.status is string && data.status == 'completed' &&
+        data.createdAt is timestamp;
+    }
+
+    // Entity 6: PartnerApplication validation blueprint (never stores raw API keys)
+    function isValidPartnerApplication(data, targetPartnerId) {
+      return data.keys().hasAll([
+          'partnerId',
+          'ownerUid',
+          'businessName',
+          'legalEntity',
+          'countryCode',
+          'category',
+          'websiteUrl',
+          'contactEmail',
+          'treasuryWallet',
+          'treasuryCardId',
+          'treasuryCardNumber',
+          'status',
+          'antiScamChecklistAccepted',
+          'dailyVolumeLimitUsd',
+          'maxSingleTxUsd',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'partnerId',
+          'ownerUid',
+          'businessName',
+          'legalEntity',
+          'countryCode',
+          'category',
+          'websiteUrl',
+          'webhookUrl',
+          'contactEmail',
+          'treasuryWallet',
+          'treasuryCardId',
+          'treasuryCardNumber',
+          'status',
+          'antiScamChecklistAccepted',
+          'apiKeyPrefix',
+          'dailyVolumeLimitUsd',
+          'maxSingleTxUsd',
+          'allowPlatformBalanceWithdrawals',
+          'settlementSource',
+          'adminReviewNote',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.partnerId) &&
+        data.partnerId == targetPartnerId &&
+        isValidId(data.ownerUid) &&
+        (data.ownerUid == request.auth.uid || isAdmin()) &&
+        data.businessName is string && data.businessName.size() >= 2 && data.businessName.size() <= 80 &&
+        data.legalEntity is string && data.legalEntity.size() >= 2 && data.legalEntity.size() <= 100 &&
+        data.countryCode is string && data.countryCode.size() >= 2 && data.countryCode.size() <= 4 && data.countryCode.matches('^[A-Z]{2,3}$') &&
+        data.category is string && data.category.size() <= 24 && data.category in ['ecommerce', 'gaming', 'saas', 'fintech', 'marketplace', 'services'] &&
+        isValidHttpsUrl(data.websiteUrl) &&
+        (!('webhookUrl' in data) || (data.webhookUrl is string && (data.webhookUrl.size() == 0 || isValidHttpsUrl(data.webhookUrl)))) &&
+        data.contactEmail is string && data.contactEmail.size() >= 5 && data.contactEmail.size() <= 120 &&
+        isValidEvmAddress(data.treasuryWallet) &&
+        isValidId(data.treasuryCardId) &&
+        isValidCardNumberId(data.treasuryCardNumber) &&
+        data.status is string && data.status.size() <= 24 && data.status in ['pending_review', 'approved', 'rejected', 'suspended'] &&
+        data.antiScamChecklistAccepted is bool && data.antiScamChecklistAccepted == true &&
+        (!('apiKeyPrefix' in data) || (data.apiKeyPrefix is string && data.apiKeyPrefix.size() <= 32)) &&
+        data.dailyVolumeLimitUsd is number && data.dailyVolumeLimitUsd >= 100 && data.dailyVolumeLimitUsd <= 5000000 &&
+        data.maxSingleTxUsd is number && data.maxSingleTxUsd >= 10 && data.maxSingleTxUsd <= 100000 &&
+        (!('allowPlatformBalanceWithdrawals' in data) || data.allowPlatformBalanceWithdrawals is bool) &&
+        (!('settlementSource' in data) || (data.settlementSource is string && data.settlementSource in ['auto', 'treasury_card', 'platform_balance'])) &&
+        (!('adminReviewNote' in data) || (data.adminReviewNote is string && data.adminReviewNote.size() <= 240)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Entity 7: MerchantTransactionRecord validation blueprint
+    function isValidMerchantTransaction(data, targetTxId) {
+      return data.keys().hasAll([
+          'txId',
+          'partnerId',
+          'partnerOwnerUid',
+          'businessName',
+          'type',
+          'customerCardLast4',
+          'treasuryCardLast4',
+          'grossUsd',
+          'feeUsd',
+          'netUsd',
+          'reference',
+          'status',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'txId',
+          'partnerId',
+          'partnerOwnerUid',
+          'businessName',
+          'type',
+          'customerCardLast4',
+          'treasuryCardLast4',
+          'grossUsd',
+          'feeUsd',
+          'netUsd',
+          'reference',
+          'status',
+          'createdAt'
+        ]) &&
+        isValidId(data.txId) &&
+        data.txId == targetTxId &&
+        isValidId(data.partnerId) &&
+        isValidId(data.partnerOwnerUid) &&
+        data.businessName is string && data.businessName.size() >= 2 && data.businessName.size() <= 80 &&
+        data.type is string && data.type.size() <= 24 && data.type in ['merchant_charge', 'merchant_payout'] &&
+        data.customerCardLast4 is string && data.customerCardLast4.size() >= 4 && data.customerCardLast4.size() <= 8 &&
+        data.treasuryCardLast4 is string && data.treasuryCardLast4.size() >= 4 && data.treasuryCardLast4.size() <= 8 &&
+        data.grossUsd is number && data.grossUsd > 0 && data.grossUsd <= 100000 &&
+        data.feeUsd is number && data.feeUsd >= 0 && data.feeUsd <= 5000 &&
+        data.netUsd is number && data.netUsd > 0 && data.netUsd <= data.grossUsd &&
+        data.reference is string && data.reference.size() >= 2 && data.reference.size() <= 96 &&
+        data.status is string && data.status.size() <= 24 && data.status in ['completed', 'blocked_fraud'] &&
+        data.createdAt is timestamp;
+    }
+
+    // Entity 8: AdminUserDoc validation blueprint
+    function isValidAdminDoc(data, targetAdminUid) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'role', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.uid == targetAdminUid &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 120 &&
+        data.role is string && data.role == 'admin' &&
+        data.createdAt is timestamp;
+    }
+
+    // Entity 9: EncryptedUserVault validation blueprint (strictly owner-only AES-256-GCM permanent wallet vault)
+    function isValidUserVault(data, targetUserId) {
+      return data.keys().hasAll([
+          'uid',
+          'primaryWalletAddress',
+          'cipherVersion',
+          'saltHex',
+          'ivHex',
+          'encryptedPayload',
+          'walletCount',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'primaryWalletAddress',
+          'cipherVersion',
+          'saltHex',
+          'ivHex',
+          'encryptedPayload',
+          'walletCount',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.uid == targetUserId &&
+        data.uid == request.auth.uid &&
+        isValidEvmAddress(data.primaryWalletAddress) &&
+        data.cipherVersion is string &&
+        data.cipherVersion.size() <= 24 &&
+        data.cipherVersion in ['aes-256-gcm-v1'] &&
+        data.saltHex is string &&
+        data.saltHex.size() >= 32 &&
+        data.saltHex.size() <= 64 &&
+        data.saltHex.matches('^[a-fA-F0-9]{32,64}$') &&
+        data.ivHex is string &&
+        data.ivHex.size() >= 24 &&
+        data.ivHex.size() <= 32 &&
+        data.ivHex.matches('^[a-fA-F0-9]{24,32}$') &&
+        data.encryptedPayload is string &&
+        data.encryptedPayload.size() >= 24 &&
+        data.encryptedPayload.size() <= 131072 &&
+        data.walletCount is number &&
+        data.walletCount >= 1 &&
+        data.walletCount <= 20 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Entity 10: LiveSystemUiConfig validation blueprint (Founder Admin & 7-AI Executive Council live UI/SEO/Feature flags)
+    function isValidLiveSystemUiConfig(data, targetConfigId) {
+      return data.keys().hasAll([
+          'configId',
+          'version',
+          'brandName',
+          'tagline',
+          'heroTitle',
+          'heroSubtitle',
+          'accentColorHex',
+          'secondaryColorHex',
+          'backgroundHex',
+          'defaultTheme',
+          'announcementEnabled',
+          'announcementText',
+          'announcementTone',
+          'maintenanceMode',
+          'maintenanceMessage',
+          'seoTitle',
+          'seoDescription',
+          'seoKeywords',
+          'hiddenTabs',
+          'cardsEnabled',
+          'swapEnabled',
+          'earnEnabled',
+          'discoverEnabled',
+          'partnerPortalEnabled',
+          'depositsEnabled',
+          'withdrawalsEnabled',
+          'customCssOverrides',
+          'updatedBy',
+          'changeSummary',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'configId',
+          'version',
+          'brandName',
+          'tagline',
+          'heroTitle',
+          'heroSubtitle',
+          'accentColorHex',
+          'secondaryColorHex',
+          'backgroundHex',
+          'defaultTheme',
+          'announcementEnabled',
+          'announcementText',
+          'announcementTone',
+          'maintenanceMode',
+          'maintenanceMessage',
+          'seoTitle',
+          'seoDescription',
+          'seoKeywords',
+          'hiddenTabs',
+          'cardsEnabled',
+          'swapEnabled',
+          'earnEnabled',
+          'discoverEnabled',
+          'partnerPortalEnabled',
+          'depositsEnabled',
+          'withdrawalsEnabled',
+          'customCssOverrides',
+          'customPages',
+          'customButtons',
+          'visualEffects',
+          'updatedBy',
+          'changeSummary',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.configId is string &&
+        data.configId == targetConfigId &&
+        data.configId == 'live_ui_config' &&
+        data.version is number &&
+        data.version >= 1 &&
+        data.version <= 1000000 &&
+        data.brandName is string &&
+        data.brandName.size() >= 2 &&
+        data.brandName.size() <= 48 &&
+        data.tagline is string &&
+        data.tagline.size() <= 140 &&
+        data.heroTitle is string &&
+        data.heroTitle.size() <= 120 &&
+        data.heroSubtitle is string &&
+        data.heroSubtitle.size() <= 240 &&
+        isValidHexColor(data.accentColorHex) &&
+        isValidHexColor(data.secondaryColorHex) &&
+        isValidHexColor(data.backgroundHex) &&
+        data.defaultTheme is string &&
+        data.defaultTheme.size() <= 12 &&
+        data.defaultTheme in ['dark', 'light'] &&
+        data.announcementEnabled is bool &&
+        data.announcementText is string &&
+        data.announcementText.size() <= 240 &&
+        data.announcementTone is string &&
+        data.announcementTone.size() <= 16 &&
+        data.announcementTone in ['gold', 'info', 'warning', 'emerald'] &&
+        data.maintenanceMode is bool &&
+        data.maintenanceMessage is string &&
+        data.maintenanceMessage.size() <= 240 &&
+        data.seoTitle is string &&
+        data.seoTitle.size() >= 4 &&
+        data.seoTitle.size() <= 100 &&
+        data.seoDescription is string &&
+        data.seoDescription.size() >= 10 &&
+        data.seoDescription.size() <= 240 &&
+        data.seoKeywords is string &&
+        data.seoKeywords.size() <= 320 &&
+        data.hiddenTabs is list &&
+        data.hiddenTabs.size() <= 6 &&
+        (data.hiddenTabs.size() == 0 || (data.hiddenTabs[0] is string && data.hiddenTabs[0].size() <= 24)) &&
+        data.cardsEnabled is bool &&
+        data.swapEnabled is bool &&
+        data.earnEnabled is bool &&
+        data.discoverEnabled is bool &&
+        data.partnerPortalEnabled is bool &&
+        data.depositsEnabled is bool &&
+        data.withdrawalsEnabled is bool &&
+        data.customCssOverrides is string &&
+        data.customCssOverrides.size() <= 8192 &&
+        (!('customPages' in data) || (
+          data.customPages is list &&
+          data.customPages.size() <= 8 &&
+          (data.customPages.size() == 0 || data.customPages[0] is map)
+        )) &&
+        (!('customButtons' in data) || (
+          data.customButtons is list &&
+          data.customButtons.size() <= 12 &&
+          (data.customButtons.size() == 0 || data.customButtons[0] is map)
+        )) &&
+        (!('visualEffects' in data) || (
+          data.visualEffects is map &&
+          data.visualEffects.keys().hasOnly([
+            'preset',
+            'intensity',
+            'cardShimmer',
+            'smoothTransitions',
+            'celebrationBurstId',
+            'celebrationMessage'
+          ]) &&
+          data.visualEffects.preset is string &&
+          data.visualEffects.preset.size() <= 32 &&
+          data.visualEffects.preset in ['none', 'aurora_gold', 'starfield_particles', 'emerald_matrix', 'royal_confetti', 'neon_waves', 'floating_orbs'] &&
+          data.visualEffects.intensity is string &&
+          data.visualEffects.intensity.size() <= 16 &&
+          data.visualEffects.intensity in ['subtle', 'medium', 'vibrant'] &&
+          data.visualEffects.cardShimmer is bool &&
+          data.visualEffects.smoothTransitions is bool &&
+          data.visualEffects.celebrationBurstId is number &&
+          data.visualEffects.celebrationBurstId >= 0 &&
+          (!('celebrationMessage' in data.visualEffects) || (data.visualEffects.celebrationMessage is string && data.visualEffects.celebrationMessage.size() <= 120))
+        )) &&
+        data.updatedBy is string &&
+        data.updatedBy.size() >= 2 &&
+        data.updatedBy.size() <= 80 &&
+        data.changeSummary is string &&
+        data.changeSummary.size() <= 280 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Collection 1: /cardProfiles/{userId}
+    match /cardProfiles/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.uid == request.auth.uid || isAdmin());
+
+      allow create: if isValidId(userId) &&
+        isValidCardProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (isAdmin() || (isOwner(userId) && incoming().billingCycle != 'founder'));
+
+      allow update: if isValidId(userId) &&
+        isValidCardProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isOwner(userId) &&
+            incoming().billingCycle != 'founder' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'walletAddress',
+              'planTier',
+              'billingCycle',
+              'planExpiresAt',
+              'cardsCount',
+              'totalUsdBalance',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // Subcollection 1A: /cardProfiles/{userId}/cards/{cardId}
+      match /cards/{cardId} {
+        allow get: if isValidId(userId) && isValidId(cardId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && isVerifiedUser() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+
+        allow create: if isValidId(userId) &&
+          isValidId(cardId) &&
+          isValidCardSnapshot(incoming(), userId, cardId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/cardProfiles/$(userId)) &&
+          (isOwner(userId) || isAdmin());
+
+        allow update: if isValidId(userId) &&
+          isValidId(cardId) &&
+          isValidCardSnapshot(incoming(), userId, cardId) &&
+          incoming().cardId == existing().cardId &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/cardProfiles/$(userId)) && (
+            isAdmin() || (
+              isOwner(userId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'cardNumber',
+                'expiryMonth',
+                'expiryYear',
+                'planTier',
+                'theme',
+                'balanceUsd',
+                'frozen',
+                'dailyLimitUsd',
+                'monthlyLimitUsd',
+                'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isValidId(userId) && isValidId(cardId) && (isOwner(userId) || isAdmin());
+      }
+
+      // Subcollection 1B: /cardProfiles/{userId}/withdrawals/{withdrawalId}
+      match /withdrawals/{withdrawalId} {
+        allow get: if isValidId(userId) && isValidId(withdrawalId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && isVerifiedUser() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+
+        allow create: if isValidId(userId) &&
+          isValidId(withdrawalId) &&
+          isValidWithdrawal(incoming(), userId, withdrawalId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/cardProfiles/$(userId)) &&
+          (isOwner(userId) || isAdmin());
+
+        allow update: if isValidId(userId) &&
+          isValidId(withdrawalId) &&
+          isValidWithdrawal(incoming(), userId, withdrawalId) &&
+          incoming().withdrawalId == existing().withdrawalId &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/cardProfiles/$(userId)) && (
+            isAdmin() || (
+              isOwner(userId) &&
+              existing().status != 'completed' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'txHash', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isValidId(userId) && isValidId(withdrawalId) && isAdmin();
+      }
+    }
+
+    // Collection 2: /cardDirectory/{cardNumberId} (global non-PII card routing)
+    match /cardDirectory/{cardNumberId} {
+      allow get: if isVerifiedUser() && isValidCardNumberId(cardNumberId);
+      allow list: if isVerifiedUser() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+
+      allow create: if isValidCardNumberId(cardNumberId) &&
+        isValidCardDirectoryEntry(incoming(), cardNumberId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/cardProfiles/$(incoming().ownerUid)) &&
+        (isOwner(incoming().ownerUid) || isAdmin());
+
+      allow update: if isValidCardNumberId(cardNumberId) &&
+        isValidCardDirectoryEntry(incoming(), cardNumberId) &&
+        incoming().cardNumberId == existing().cardNumberId &&
+        incoming().cardId == existing().cardId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/cardProfiles/$(existing().ownerUid)) && (
+          isAdmin() || (
+            isOwner(existing().ownerUid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'cardholderLabel',
+              'planTier',
+              'theme',
+              'active',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidCardNumberId(cardNumberId) && (isOwner(existing().ownerUid) || isAdmin());
+    }
+
+    // Collection 3: /cardTransfers/{transferId} (immutable cross-version transfer ledger)
+    match /cardTransfers/{transferId} {
+      allow get: if isValidId(transferId) && isVerifiedUser() && (
+        resource.data.fromUid == request.auth.uid ||
+        resource.data.toUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.fromUid == request.auth.uid ||
+        resource.data.toUid == request.auth.uid ||
+        isAdmin()
+      );
+
+      allow create: if isValidId(transferId) &&
+        isVerifiedUser() &&
+        isValidCardTransfer(incoming(), transferId) &&
+        incoming().fromUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/cardDirectory/$(incoming().toCardNumber)) &&
+        get(/databases/$(database)/documents/cardDirectory/$(incoming().toCardNumber)).data.ownerUid == incoming().toUid;
+
+      allow update, delete: if isValidId(transferId) && isAdmin();
+    }
+
+    // Collection 4: /partnerApplications/{partnerId} (worldwide external merchant onboarding & RBAC)
+    match /partnerApplications/{partnerId} {
+      allow get: if isValidId(partnerId) && isVerifiedUser() && (
+        resource.data.ownerUid == request.auth.uid || isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerUid == request.auth.uid || isAdmin()
+      );
+
+      allow create: if isValidId(partnerId) &&
+        isVerifiedUser() &&
+        isValidPartnerApplication(incoming(), partnerId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/cardProfiles/$(incoming().ownerUid)) && (
+          isAdmin() || (
+            incoming().ownerUid == request.auth.uid &&
+            incoming().status == 'pending_review' &&
+            !('apiKeyPrefix' in incoming()) &&
+            incoming().dailyVolumeLimitUsd <= 10000 &&
+            incoming().maxSingleTxUsd <= 2500
+          )
+        );
+
+      allow update: if isValidId(partnerId) &&
+        isVerifiedUser() &&
+        isValidPartnerApplication(incoming(), partnerId) &&
+        incoming().partnerId == existing().partnerId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            existing().ownerUid == request.auth.uid &&
+            existing().status != 'suspended' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'webhookUrl',
+              'contactEmail',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(partnerId) && isAdmin();
+    }
+
+    // Collection 5: /merchantTransactions/{txId} (immutable partner charge & payout receipts)
+    match /merchantTransactions/{txId} {
+      allow get: if isValidId(txId) && isVerifiedUser() && (
+        resource.data.partnerOwnerUid == request.auth.uid || isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.partnerOwnerUid == request.auth.uid || isAdmin()
+      );
+
+      allow create: if isValidId(txId) &&
+        isVerifiedUser() &&
+        isValidMerchantTransaction(incoming(), txId) &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/partnerApplications/$(incoming().partnerId)) && (
+          isAdmin() || incoming().partnerOwnerUid == request.auth.uid
+        );
+
+      allow update, delete: if isValidId(txId) && isAdmin();
+    }
+
+    // Collection 6: /admins/{adminUid}
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(adminUid) && isValidAdminDoc(incoming(), adminUid) && isAdmin() && incoming().createdAt == request.time;
+      allow update: if isValidId(adminUid) && isValidAdminDoc(incoming(), adminUid) && isAdmin() && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(adminUid) && isAdmin();
+    }
+
+    // Collection 7: /userVaults/{userId} (strictly owner-only encrypted permanent wallet vault; even admins cannot read)
+    match /userVaults/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserVault(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserVault(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().primaryWalletAddress == existing().primaryWalletAddress &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'cipherVersion',
+          'saltHex',
+          'ivHex',
+          'encryptedPayload',
+          'walletCount',
+          'updatedAt'
+        ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+    }
+
+    // Collection 8: /systemConfig/{configId} (public non-PII live UI/SEO/Feature config, strictly Admin-written)
+    match /systemConfig/{configId} {
+      allow get: if isValidId(configId) && configId == 'live_ui_config';
+      allow list: if false;
+
+      allow create: if isAdmin() &&
+        isValidId(configId) &&
+        configId == 'live_ui_config' &&
+        isValidLiveSystemUiConfig(incoming(), configId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(configId) &&
+        configId == 'live_ui_config' &&
+        isValidLiveSystemUiConfig(incoming(), configId) &&
+        incoming().configId == existing().configId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // Entity 11: AdminControlState validator (strictly Admin-only tombstone & sync registry)
+    function isValidAdminControlState(data, targetStateId) {
+      return data.keys().hasAll([
+          'stateId',
+          'trashClearedBeforeMs',
+          'purgedTrashIds',
+          'permanentlyDeletedCardIds',
+          'permanentlyDeletedPartnerIds',
+          'unblockedWalletTimestamps',
+          'updatedBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'stateId',
+          'trashClearedBeforeMs',
+          'purgedTrashIds',
+          'permanentlyDeletedCardIds',
+          'permanentlyDeletedPartnerIds',
+          'unblockedWalletTimestamps',
+          'updatedBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.stateId is string && data.stateId == 'master_control' && data.stateId == targetStateId &&
+        data.trashClearedBeforeMs is number && data.trashClearedBeforeMs >= 0 &&
+        data.purgedTrashIds is map && data.purgedTrashIds.size() <= 500 &&
+        data.permanentlyDeletedCardIds is map && data.permanentlyDeletedCardIds.size() <= 500 &&
+        data.permanentlyDeletedPartnerIds is map && data.permanentlyDeletedPartnerIds.size() <= 500 &&
+        data.unblockedWalletTimestamps is map && data.unblockedWalletTimestamps.size() <= 500 &&
+        data.updatedBy is string && data.updatedBy.size() >= 2 && data.updatedBy.size() <= 80 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Collection 9: /adminControlState/{stateId} (strictly Founder Admin read/write; never public)
+    match /adminControlState/{stateId} {
+      allow get: if isAdmin() && isValidId(stateId) && stateId == 'master_control';
+      allow list: if false;
+
+      allow create: if isAdmin() &&
+        isValidId(stateId) &&
+        stateId == 'master_control' &&
+        isValidAdminControlState(incoming(), stateId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(stateId) &&
+        stateId == 'master_control' &&
+        isValidAdminControlState(incoming(), stateId) &&
+        incoming().stateId == existing().stateId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // Entity 12: UserBotCloudState validator (strictly owner-only cross-device Ahraxhy Bot cloud state; zero raw secrets)
+    function isValidUserBotCloudState(data, targetUserId) {
+      return data.keys().hasAll([
+          'uid',
+          'schemaVersion',
+          'paperBalanceUsd',
+          'stateJson',
+          'updatedAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'schemaVersion',
+          'paperBalanceUsd',
+          'stateJson',
+          'updatedAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.uid == targetUserId &&
+        data.uid == request.auth.uid &&
+        data.schemaVersion is number &&
+        data.schemaVersion >= 1 &&
+        data.schemaVersion <= 100 &&
+        data.paperBalanceUsd is number &&
+        data.paperBalanceUsd >= 0 &&
+        data.paperBalanceUsd <= 100000000 &&
+        data.stateJson is string &&
+        data.stateJson.size() >= 2 &&
+        data.stateJson.size() <= 65536 &&
+        data.updatedAtMs is number &&
+        data.updatedAtMs >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Collection 10: /botStates/{userId} (owner-only cross-device Ahraxhy Bot state sync)
+    match /botStates/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserBotCloudState(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserBotCloudState(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'schemaVersion',
+          'paperBalanceUsd',
+          'stateJson',
+          'updatedAtMs',
+          'updatedAt'
+        ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+    }
+  }
+}

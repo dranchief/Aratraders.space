@@ -1,0 +1,50 @@
+{
+  "connectorsBySub": {},
+  "webhooksBySub": {
+    "free:0xc862a643b2e3fa47dda96c8892c0379a8c2dbcb5": {
+      "hookId": "tvh_841b85d1bce57796",
+      "ownerSub": "free:0xc862a643b2e3fa47dda96c8892c0379a8c2dbcb5",
+      "secretHash": "f474313f17562d6539eef1c0fd8af1a54061f016cba80b4030a6cf57c096f04b",
+      "secretMasked": "tvse••••••54d2",
+      "enabled": true,
+      "recentAlerts": []
+    },
+    "free:ip_12ca17b49af22894": {
+      "hookId": "tvh_7043af7b15f66b25",
+      "ownerSub": "free:ip_12ca17b49af22894",
+      "secretHash": "4be9be783830eefeaef3d7e9f20d53e44fbfb1ac4a830ef3927e53182c8854b5",
+      "secretMasked": "tvse••••••1899",
+      "enabled": true,
+      "recentAlerts": []
+    }
+  },
+  "sessionKeysBySub": {},
+  "fleetBySub": {
+    "free:0xc862a643b2e3fa47dda96c8892c0379a8c2dbcb5": []
+  },
+  "communityStrategies": [],
+  "telegramTwoWayBySub": {
+    "free:ip_12ca17b49af22894": {
+      "hookId": "tgh_30d3e9aa05762208",
+      "ownerSub": "free:ip_12ca17b49af22894",
+      "enabled": true,
+      "recentCommands": [
+        {
+          "id": "tgc_e91f30",
+          "at": 1797358951275,
+          "command": "/screener",
+          "reply": "🎯 Live Screener Snapshot:\n• BTC/USDT: 45681.57\n• ETH/USDT: 1412.06\n• SOL/USDT: 56.2500\n• EUR/USD: 1.07775\n• GBP/USD: 1.28617\n• XAU/USD: 3721.11",
+          "source": "ui"
+        },
+        {
+          "id": "tgc_e69375",
+          "at": 1797358950962,
+          "command": "/status",
+          "reply": "🤖 Ahraxhy 24/7 Cloud Status\n• Watchdog: STANDBY\n• Cloud Fleet: 0/0 active (0 Live CEX/OANDA)\n• Scans Completed: 0\n• Commands: /status /pnl /positions /screener /pause /resume /closeall /kill",
+          "source": "ui"
+        }
+      ],
+      "lastCommandAt": 1797358951275
+    }
+  }
+}

@@ -1,0 +1,113 @@
+{
+  "version": 1,
+  "lastRecoveredAt": 1797426404656,
+  "serverBootCount": 7,
+  "positionsBySub": {
+    "free:ip_12ca17b49af22894": [
+      {
+        "id": "pos_624933b7",
+        "ownerSub": "free:ip_12ca17b49af22894",
+        "symbol": "BTCUSDT",
+        "marketType": "crypto",
+        "side": "SHORT",
+        "expectedEntryPrice": 43888.345,
+        "actualEntryPrice": 43888.34,
+        "slippageBps": 0,
+        "sizeUsd": 6666.66,
+        "quantity": 0.1519,
+        "leverage": 3,
+        "riskUsd": 100,
+        "riskPct": 1,
+        "stopLoss": 44546.6651,
+        "takeProfit": 42440.02478,
+        "liquidationPrice": 57054.842,
+        "partialTpDone": false,
+        "breakevenLocked": false,
+        "trailingSlActive": true,
+        "venue": "server_paper_engine",
+        "regimeAtEntry": "TRENDING",
+        "entryReason": "MTF-Aligned TRENDING entry (ADX 36.8, 4H BEARISH, 1D BEARISH)",
+        "openedAt": 1797414005493,
+        "lastReconciledAt": 1797414005493,
+        "lastMarkPrice": 43888.34,
+        "unrealizedPnlUsd": 0,
+        "feesPaidUsd": 1.33,
+        "status": "open"
+      }
+    ]
+  },
+  "postMortemsBySub": {},
+  "propFirmBySub": {},
+  "cooldownBySub": {},
+  "twoFactorBySub": {},
+  "idempotencyCache": {
+    "free:ip_12ca17b49af22894:test_1797414005254": {
+      "at": 1797414005493,
+      "response": {
+        "ok": true,
+        "position": {
+          "id": "pos_624933b7",
+          "ownerSub": "free:ip_12ca17b49af22894",
+          "symbol": "BTCUSDT",
+          "marketType": "crypto",
+          "side": "SHORT",
+          "expectedEntryPrice": 43888.345,
+          "actualEntryPrice": 43888.34,
+          "slippageBps": 0,
+          "sizeUsd": 6666.66,
+          "quantity": 0.1519,
+          "leverage": 3,
+          "riskUsd": 100,
+          "riskPct": 1,
+          "stopLoss": 44546.6651,
+          "takeProfit": 42440.02478,
+          "liquidationPrice": 57054.842,
+          "partialTpDone": false,
+          "breakevenLocked": false,
+          "trailingSlActive": true,
+          "venue": "server_paper_engine",
+          "regimeAtEntry": "TRENDING",
+          "entryReason": "MTF-Aligned TRENDING entry (ADX 36.8, 4H BEARISH, 1D BEARISH)",
+          "openedAt": 1797414005493,
+          "lastReconciledAt": 1797414005493,
+          "lastMarkPrice": 43888.34,
+          "unrealizedPnlUsd": 0,
+          "feesPaidUsd": 1.33,
+          "status": "open"
+        },
+        "sizing": {
+          "allowed": true,
+          "maxLeverageCap": 5,
+          "appliedLeverage": 3,
+          "riskPct": 1,
+          "riskUsd": 100,
+          "marginRequiredUsd": 2222.22,
+          "positionNotionalUsd": 6666.66,
+          "quantity": 0.1519,
+          "stopLossPrice": 44546.6651,
+          "liquidationPrice": 57054.842,
+          "liqDistancePct": 30,
+          "slDistanceToLiqBufferPct": 95,
+          "slSafeFromLiquidation": true,
+          "rejectionReason": null
+        },
+        "mtfConfluence": {
+          "h4Bias": "BEARISH",
+          "d1Bias": "BEARISH",
+          "aligned": true,
+          "allowedDirections": [
+            "SHORT"
+          ],
+          "entryPermitted15m": true
+        },
+        "bracketOrderSpec": {
+          "nativeExchangeSlTpAttached": true,
+          "orderType": "POST_ONLY_LIMIT",
+          "stopLoss": 44546.6651,
+          "takeProfit": 42440.02478,
+          "partialTpRule": "Reduce-Only 50% at 1:1.5R + Auto-Breakeven SL (+0.12% fee buffer)"
+        }
+      }
+    }
+  }
+}
