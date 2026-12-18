@@ -189,8 +189,8 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
 
   let lastError: unknown = new Error('All fallback AI providers failed.');
   const fullSystem = `${params.systemInstruction}\n${JSON_CONTRACT_REMINDER}`;
-  // Trim oversized telemetry safely for 32k-128k context models while keeping all critical data
-  const boundedPrompt = params.userPrompt.slice(0, 36_000);
+  // Keep prompt compact so free upstream providers respond quickly within cPanel gateway timeouts
+  const boundedPrompt = params.userPrompt.slice(0, 20_000);
 
   for (const providerId of providers) {
     const cfg = PROVIDER_CONFIGS[providerId];
@@ -207,7 +207,7 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
 
       const sendRequest = async (includeJsonFormat: boolean): Promise<string> => {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 35_000);
+        const timer = setTimeout(() => controller.abort(), 20_000);
         try {
           const payload: Record<string, unknown> = {
             model,
