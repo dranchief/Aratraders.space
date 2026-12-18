@@ -34,6 +34,7 @@ export interface PreparedCouncilMediaResult {
   parts: Part[];
   attachments: CouncilMessageAttachment[];
   remoteGeminiFileNames: string[];
+  externalVisionImages: Array<{ mimeType: string; base64: string; name: string }>;
   manifestSummary: string;
 }
 
@@ -291,12 +292,13 @@ function extractReadableStringsFromBinary(buf: Buffer, maxChars = 16_000): strin
 }
 
 export async function prepareCouncilMediaParts(
-  ai: GoogleGenAI,
+  ai: GoogleGenAI | null,
   files: UploadedCouncilFileInput[]
 ): Promise<PreparedCouncilMediaResult> {
   const parts: Part[] = [];
   const attachments: CouncilMessageAttachment[] = [];
   const remoteGeminiFileNames: string[] = [];
+  const externalVisionImages: Array<{ mimeType: string; base64: string; name: string }> = [];
   const manifestLines: string[] = [];
 
   for (const item of files) {
@@ -317,20 +319,27 @@ export async function prepareCouncilMediaParts(
     };
     attachments.push(attachmentMeta);
 
-    // 1) VIDEO: Always use Gemini Files API so video frames + audio track are fully processed at any size
+    // 1) VIDEO: Uses Gemini Files API if Gemini is active; otherwise provides metadata notice
     if (kind === 'video') {
       const videoMime = mimeType.startsWith('video/') ? mimeType : 'video/mp4';
-      const uploaded = await uploadToGeminiFilesAndWait(ai, safePath, videoMime, displayName);
-      remoteGeminiFileNames.push(uploaded.remoteName);
-      parts.push({
-        text: `[ATTACHED VIDEO: "${displayName}" · ${videoMime} · ${formatBytes(sizeBytes)}] — Watch all visual frames, on-screen text, actions, and listen to the full audio track carefully.`,
-      });
-      parts.push(createPartFromUri(uploaded.uri, uploaded.mimeType));
-      manifestLines.push(`• VIDEO: ${displayName} (${videoMime}, ${formatBytes(sizeBytes)}) — loaded via Gemini Video Vision & Audio`);
+      if (ai) {
+        const uploaded = await uploadToGeminiFilesAndWait(ai, safePath, videoMime, displayName);
+        remoteGeminiFileNames.push(uploaded.remoteName);
+        parts.push({
+          text: `[ATTACHED VIDEO: "${displayName}" · ${videoMime} · ${formatBytes(sizeBytes)}] — Watch all visual frames, on-screen text, actions, and listen to the full audio track carefully.`,
+        });
+        parts.push(createPartFromUri(uploaded.uri, uploaded.mimeType));
+        manifestLines.push(`• VIDEO: ${displayName} (${videoMime}, ${formatBytes(sizeBytes)}) — loaded via Gemini Video Vision & Audio`);
+      } else {
+        parts.push({
+          text: `[ATTACHED VIDEO: "${displayName}" · ${videoMime} · ${formatBytes(sizeBytes)}] — Note: Direct video frame decoding requires GEMINI_API_KEY; active provider is text/image-only.`,
+        });
+        manifestLines.push(`• VIDEO: ${displayName} (${videoMime}, ${formatBytes(sizeBytes)}) — metadata only (Gemini key not set)`);
+      }
       continue;
     }
 
-    // 2) IMAGE / PDF / AUDIO: Native Gemini multimodal (inline for <= 12MB, Files API for > 12MB)
+    // 2) IMAGE / PDF / AUDIO: Native Gemini multimodal + Base64 Vision fallback for external providers (#4, #5)
     if (kind === 'image' || kind === 'pdf' || kind === 'audio') {
       const effectiveMime =
         kind === 'pdf'
@@ -345,11 +354,20 @@ export async function prepareCouncilMediaParts(
         text: `[ATTACHED ${kind.toUpperCase()}: "${displayName}" · ${effectiveMime} · ${formatBytes(sizeBytes)}] — Inspect every visual/document/audio detail thoroughly.`,
       });
 
-      if (sizeBytes > INLINE_MAX_BYTES) {
+      if (kind === 'image' && sizeBytes <= 6 * 1024 * 1024) {
+        const imgBuf = fs.readFileSync(safePath);
+        const b64 = imgBuf.toString('base64');
+        externalVisionImages.push({ mimeType: effectiveMime, base64: b64, name: displayName });
+        if (ai) {
+          parts.push({ inlineData: { mimeType: effectiveMime, data: b64 } });
+        }
+        manifestLines.push(`• IMAGE: ${displayName} (${effectiveMime}, ${formatBytes(sizeBytes)}) — vision ready (Gemini + OpenAI-compatible Vision)`);
+      } else if (ai && sizeBytes > INLINE_MAX_BYTES) {
         const uploaded = await uploadToGeminiFilesAndWait(ai, safePath, effectiveMime, displayName);
         remoteGeminiFileNames.push(uploaded.remoteName);
         parts.push(createPartFromUri(uploaded.uri, uploaded.mimeType));
-      } else {
+        manifestLines.push(`• ${kind.toUpperCase()}: ${displayName} (${effectiveMime}, ${formatBytes(sizeBytes)}) — loaded via Gemini Files API`);
+      } else if (ai) {
         const buf = fs.readFileSync(safePath);
         parts.push({
           inlineData: {
@@ -357,8 +375,18 @@ export async function prepareCouncilMediaParts(
             data: buf.toString('base64'),
           },
         });
+        manifestLines.push(`• ${kind.toUpperCase()}: ${displayName} (${effectiveMime}, ${formatBytes(sizeBytes)}) — loaded natively`);
+      } else {
+        // Non-Gemini readable text extraction fallback for PDFs/other binaries
+        const buf = fs.readFileSync(safePath);
+        const readable = extractReadableStringsFromBinary(buf, 16_000);
+        if (readable) {
+          parts.push({
+            text: `[EXTRACTED TEXT FROM "${displayName}"]\n${readable}\n[END OF "${displayName}"]`,
+          });
+        }
+        manifestLines.push(`• ${kind.toUpperCase()}: ${displayName} (${effectiveMime}, ${formatBytes(sizeBytes)}) — text-extracted fallback`);
       }
-      manifestLines.push(`• ${kind.toUpperCase()}: ${displayName} (${effectiveMime}, ${formatBytes(sizeBytes)}) — loaded natively`);
       continue;
     }
 
@@ -442,6 +470,7 @@ export async function prepareCouncilMediaParts(
     parts,
     attachments,
     remoteGeminiFileNames,
+    externalVisionImages,
     manifestSummary: manifestLines.join('\n'),
   };
 }
@@ -457,6 +486,33 @@ export function cleanupTempUploadedFiles(files: UploadedCouncilFileInput[]): voi
       // Ignore cleanup errors
     }
   }
+}
+
+/**
+ * Sweeps orphaned temp upload files older than maxAgeMs left behind after server restarts/crashes (#37).
+ */
+export function sweepOrphanedCouncilTempUploads(maxAgeMs = 30 * 60_000): number {
+  let removed = 0;
+  try {
+    if (!fs.existsSync(COUNCIL_TMP_DIR)) return 0;
+    const now = Date.now();
+    for (const ent of fs.readdirSync(COUNCIL_TMP_DIR)) {
+      const full = path.resolve(COUNCIL_TMP_DIR, ent);
+      if (!full.startsWith(COUNCIL_TMP_DIR + path.sep)) continue;
+      try {
+        const stat = fs.statSync(full);
+        if (stat.isFile() && now - stat.mtimeMs > maxAgeMs) {
+          fs.unlinkSync(full);
+          removed += 1;
+        }
+      } catch {
+        // ignore individual file errors
+      }
+    }
+  } catch {
+    // ignore dir errors
+  }
+  return removed;
 }
 
 export async function cleanupRemoteGeminiFiles(

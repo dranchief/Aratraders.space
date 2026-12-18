@@ -1,0 +1,280 @@
+{
+  "modelVersion": "quant-brain-2.1.0",
+  "modelValidated": false,
+  "driftStatus": "NOMINAL",
+  "forexEngineEnabled": true,
+  "onchainEngineEnabled": true,
+  "liveTradingEnabled": false,
+  "autonomousBotRunning": true,
+  "autoScansCompleted": 612,
+  "lastAutoScanAt": 1797624568790,
+  "executionMode": "paper",
+  "killSwitchActive": false,
+  "killSwitchReason": "",
+  "forexEquityUsd": 10000,
+  "onchainPortfolioUsd": 2500,
+  "peakEquityUsd": 12500,
+  "dailyStartEquityUsd": 12500,
+  "dailyDateKey": "2026-12-18",
+  "realizedPnlUsd": 0,
+  "riskConfig": {
+    "riskPerTradePct": 0.5,
+    "maxDailyLossPct": 3,
+    "maxPortfolioDrawdownPct": 8,
+    "maxOpenPositions": 3,
+    "maxCorrelatedExposure": 2,
+    "maxLeverage": 10,
+    "maxSpreadBps": 18,
+    "maxSlippageBps": 25,
+    "minRewardRisk": 1.5,
+    "duplicateCooldownSec": 180,
+    "requireHardStopLoss": true,
+    "forbidMartingaleGrid": true
+  },
+  "strategies": [
+    {
+      "id": "ai_trend_following",
+      "name": "1. AI Trend Following",
+      "category": "multi",
+      "enabled": true,
+      "riskWeightPct": 20,
+      "suitableRegimes": [
+        "TRENDING_UP",
+        "TRENDING_DOWN"
+      ],
+      "entrySummary": "EMA 20/50/200 aligned + positive slope + RSI pullback confirmation (48–68)",
+      "exitSummary": "Hard ATR(1.6×) SL, ATR(3.2×) TP, 50% partial TP1 + Break-Even + Trailing Stop",
+      "maxRiskPerTradePct": 0.5,
+      "minRewardRisk": 1.8,
+      "lastValidatedAt": null,
+      "lastOosWinRatePct": null,
+      "lastOosProfitFactor": null,
+      "liveEligible": false
+    },
+    {
+      "id": "smart_scalping",
+      "name": "2. Smart Gold & FX Scalping",
+      "category": "forex",
+      "enabled": true,
+      "riskWeightPct": 15,
+      "suitableRegimes": [
+        "TRENDING_UP",
+        "TRENDING_DOWN"
+      ],
+      "entrySummary": "M5/M15 EMA9/21 micro-impulse + spread < 25% ATR + London/NY liquidity window",
+      "exitSummary": "Tight ATR(1.3×) SL, ATR(2.3×) TP, fast break-even lock (Zero Martingale)",
+      "maxRiskPerTradePct": 0.5,
+      "minRewardRisk": 1.6,
+      "lastValidatedAt": null,
+      "lastOosWinRatePct": null,
+      "lastOosProfitFactor": null,
+      "liveEligible": false
+    },
+    {
+      "id": "breakout_trading",
+      "name": "3. Volatility Breakout",
+      "category": "multi",
+      "enabled": true,
+      "riskWeightPct": 12,
+      "suitableRegimes": [
+        "TRENDING_UP",
+        "TRENDING_DOWN",
+        "HIGH_VOLATILITY"
+      ],
+      "entrySummary": "Close breaks 20-bar Donchian high/low with expanding ATR & volume confirmation",
+      "exitSummary": "Opposite range midpoint / ATR(1.8×) SL and ATR(3.6×) TP",
+      "maxRiskPerTradePct": 0.5,
+      "minRewardRisk": 1.8,
+      "lastValidatedAt": null,
+      "lastOosWinRatePct": null,
+      "lastOosProfitFactor": null,
+      "liveEligible": false
+    },
+    {
+      "id": "mean_reversion",
+      "name": "4. Statistical Mean Reversion",
+      "category": "multi",
+      "enabled": true,
+      "riskWeightPct": 10,
+      "suitableRegimes": [
+        "RANGING"
+      ],
+      "entrySummary": "Ranging regime only + Bollinger 2σ touch + Z-Score |z| ≥ 1.8 + RSI extreme",
+      "exitSummary": "Target Bollinger Midline (EMA20) with strict Hard Stop outside 2.8σ band",
+      "maxRiskPerTradePct": 0.4,
+      "minRewardRisk": 1.5,
+      "lastValidatedAt": null,
+      "lastOosWinRatePct": null,
+      "lastOosProfitFactor": null,
+      "liveEligible": false
+    },
+    {
+      "id": "momentum_trading",
+      "name": "5. Momentum Acceleration",
+      "category": "multi",
+      "enabled": true,
+      "riskWeightPct": 10,
+      "suitableRegimes": [
+        "TRENDING_UP",
+        "TRENDING_DOWN"
+      ],
+      "entrySummary": "ROC(10) directional thrust + RSI momentum breakout + higher-timeframe alignment",
+      "exitSummary": "ATR(1.5×) Hard SL and momentum exhaustion / ATR(3.0×) TP",
+      "maxRiskPerTradePct": 0.5,
+      "minRewardRisk": 1.8,
+      "lastValidatedAt": null,
+      "lastOosWinRatePct": null,
+      "lastOosProfitFactor": null,
+      "liveEligible": false
+    },
+    {
+      "id": "statistical_arbitrage",
+      "name": "6. Statistical Arbitrage",
+      "category": "multi",
+      "enabled": false,
+      "riskWeightPct": 8,
+      "suitableRegimes": [
+        "RANGING"
+      ],
+      "entrySummary": "Spread Z-Score divergence > 2.0 on historically cointegrated pair baskets",
+      "exitSummary": "Mean-reversion exit at Z=0.2 or hard stop at Z=3.2 after fees & funding",
+      "maxRiskPerTradePct": 0.4,
+      "minRewardRisk": 1.5,
+      "lastValidatedAt": null,
+      "lastOosWinRatePct": null,
+      "lastOosProfitFactor": null,
+      "liveEligible": false
+    },
+    {
+      "id": "cross_market_arbitrage",
+      "name": "7. Cross-Market Basis Arbitrage",
+      "category": "multi",
+      "enabled": false,
+      "riskWeightPct": 5,
+      "suitableRegimes": [
+        "RANGING",
+        "HIGH_VOLATILITY"
+      ],
+      "entrySummary": "Net basis > total fees + slippage + latency buffer across CEX/DEX/FX feeds",
+      "exitSummary": "Atomic leg convergence or hard timeout hedge (never assumes risk-free profit)",
+      "maxRiskPerTradePct": 0.35,
+      "minRewardRisk": 1.5,
+      "lastValidatedAt": null,
+      "lastOosWinRatePct": null,
+      "lastOosProfitFactor": null,
+      "liveEligible": false
+    },
+    {
+      "id": "forex_correlation",
+      "name": "8. Forex Correlation Matrix",
+      "category": "forex",
+      "enabled": true,
+      "riskWeightPct": 5,
+      "suitableRegimes": [
+        "TRENDING_UP",
+        "TRENDING_DOWN"
+      ],
+      "entrySummary": "Cross-confirms EURUSD vs inverse USDCHF & XAUUSD vs XAGUSD momentum",
+      "exitSummary": "Blocks conflicting trades & scales only when basket correlation agrees",
+      "maxRiskPerTradePct": 0.5,
+      "minRewardRisk": 1.6,
+      "lastValidatedAt": null,
+      "lastOosWinRatePct": null,
+      "lastOosProfitFactor": null,
+      "liveEligible": false
+    },
+    {
+      "id": "onchain_dex_arbitrage",
+      "name": "9. On-Chain DEX Arbitrage",
+      "category": "onchain",
+      "enabled": true,
+      "riskWeightPct": 5,
+      "suitableRegimes": [
+        "RANGING",
+        "HIGH_VOLATILITY"
+      ],
+      "entrySummary": "Scans live multi-pool DEX spread > (2× swap fee + gas + price impact + MEV buffer)",
+      "exitSummary": "Simulated transaction preview before wallet signature; rejects negative net EV",
+      "maxRiskPerTradePct": 0.35,
+      "minRewardRisk": 1.5,
+      "lastValidatedAt": null,
+      "lastOosWinRatePct": null,
+      "lastOosProfitFactor": null,
+      "liveEligible": false
+    },
+    {
+      "id": "liquidity_trading",
+      "name": "10. Liquidity Sweep & Orderflow",
+      "category": "multi",
+      "enabled": true,
+      "riskWeightPct": 5,
+      "suitableRegimes": [
+        "RANGING",
+        "TRENDING_UP",
+        "TRENDING_DOWN"
+      ],
+      "entrySummary": "Detects swing high/low liquidity sweep with rapid rejection wick & volume surge",
+      "exitSummary": "Hard SL beyond sweep wick + opposite liquidity target (min 1:2 R:R)",
+      "maxRiskPerTradePct": 0.5,
+      "minRewardRisk": 2,
+      "lastValidatedAt": null,
+      "lastOosWinRatePct": null,
+      "lastOosProfitFactor": null,
+      "liveEligible": false
+    },
+    {
+      "id": "market_making_research",
+      "name": "11. Market-Making Research Module",
+      "category": "onchain",
+      "enabled": false,
+      "riskWeightPct": 0,
+      "suitableRegimes": [
+        "RANGING"
+      ],
+      "entrySummary": "Avellaneda-Stoikov inventory-skew quote research (strictly Paper/Research mode)",
+      "exitSummary": "Hard inventory cap & volatility pause when adverse selection rises",
+      "maxRiskPerTradePct": 0.25,
+      "minRewardRisk": 1.5,
+      "lastValidatedAt": null,
+      "lastOosWinRatePct": null,
+      "lastOosProfitFactor": null,
+      "liveEligible": false
+    },
+    {
+      "id": "multi_strategy_portfolio",
+      "name": "12. Multi-Strategy Portfolio Allocator",
+      "category": "multi",
+      "enabled": true,
+      "riskWeightPct": 5,
+      "suitableRegimes": [
+        "TRENDING_UP",
+        "TRENDING_DOWN",
+        "RANGING",
+        "HIGH_VOLATILITY"
+      ],
+      "entrySummary": "Selects highest-scoring validated strategy matching current live market regime",
+      "exitSummary": "Enforces unified portfolio drawdown, correlation caps & strategy de-allocation on drift",
+      "maxRiskPerTradePct": 0.5,
+      "minRewardRisk": 1.6,
+      "lastValidatedAt": null,
+      "lastOosWinRatePct": null,
+      "lastOosProfitFactor": null,
+      "liveEligible": false
+    }
+  ],
+  "connectedTerminals": [],
+  "pendingEaOrders": [],
+  "pendingDexTickets": [],
+  "proposals": [],
+  "positions": [],
+  "auditLogs": [
+    {
+      "id": "aud-boot-1797594618975",
+      "timestamp": 1797594618975,
+      "severity": "info",
+      "category": "RISK_ENGINE",
+      "summary": "AHRAXHY QUANT AI initialized in Paper Mode with conservative Risk Engine limits (0.5% risk/trade, 3% daily loss, 8% max DD, Live disabled)."
+    }
+  ],
+  "recentOrderKeys": {}
+}

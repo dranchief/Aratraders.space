@@ -14,6 +14,7 @@ import {
   type BrokerMarginReconciliationResult,
   type LiveConnectorVenue,
 } from './ahraxhyLiveBridge.ts';
+import { registerAhraxhyCouncilControlHooks } from './aiCouncilHardeningCore.ts';
 import {
   checkEconomicNewsBlackout,
   computeAdaptiveMetaLearnerSignal,
@@ -1640,6 +1641,81 @@ let lastBrokerMarginReport: BrokerMarginReconciliationResult | null = null;
 let lastBrokerMarginCheckAt = 0;
 
 export function registerAhraxhyQuantAi(app: Express, authHooks?: QuantAuthHooks): void {
+  // Expose live Ahraxhy Bot read/pause/kill-switch controls directly to AI 7 Council (#44)
+  registerAhraxhyCouncilControlHooks({
+    getAhraxhySummary: () => {
+      const ws = getWsStreamStatus();
+      const openPos = Array.isArray(quantState.positions)
+        ? quantState.positions.filter((p) => p.status === 'OPEN')
+        : [];
+      return {
+        killSwitchActive: Boolean(quantState.killSwitchActive),
+        killSwitchReason: String(quantState.killSwitchReason || ''),
+        forexEngineEnabled: Boolean(quantState.forexEngineEnabled),
+        onchainEngineEnabled: Boolean(quantState.onchainEngineEnabled),
+        liveTradingEnabled: Boolean(quantState.liveTradingEnabled),
+        openPositionsCount: openPos.length,
+        forexEquityUsd: Number(quantState.forexEquityUsd) || 0,
+        onchainPortfolioUsd: Number(quantState.onchainPortfolioUsd) || 0,
+        realizedPnlUsd: Number((Number(quantState.realizedPnlUsd) || 0).toFixed(2)),
+        connectedTerminalsCount: Array.isArray(quantState.connectedTerminals)
+          ? quantState.connectedTerminals.length
+          : 0,
+        wsConnected: Boolean(ws.connected),
+        openSymbols: openPos.slice(0, 12).map((p) => String(p.symbol || 'UNKNOWN')),
+      };
+    },
+    setAhraxhyKillSwitch: async (active: boolean, reason: string) => {
+      quantState.killSwitchActive = active;
+      quantState.killSwitchReason = active ? String(reason || 'Triggered by AI 7 Council').slice(0, 200) : '';
+      let cancelledOrders = 0;
+      if (active) {
+        quantState.forexEngineEnabled = false;
+        quantState.onchainEngineEnabled = false;
+        quantState.autonomousBotRunning = false;
+        try {
+          const cancelRes = await cancelAllOpenBrokerOrders();
+          cancelledOrders = cancelRes.cancelledCount || 0;
+        } catch {
+          // non-fatal broker cancel error
+        }
+      }
+      appendAudit(
+        active ? 'critical' : 'info',
+        'ADMIN',
+        active
+          ? `AI 7 triggered Kill-Switch: ${quantState.killSwitchReason} (cancelled=${cancelledOrders})`
+          : `AI 7 cleared Kill-Switch: ${reason}`
+      );
+      saveQuantState();
+      return {
+        ok: true,
+        killSwitchActive: quantState.killSwitchActive,
+        cancelledOrders,
+        detail: active
+          ? `Kill-Switch activated & engines halted (cancelled ${cancelledOrders} broker order(s)).`
+          : 'Kill-Switch cleared.',
+      };
+    },
+    setAhraxhyEnginesPaused: (paused: boolean, reason: string) => {
+      quantState.forexEngineEnabled = !paused;
+      quantState.onchainEngineEnabled = !paused;
+      quantState.autonomousBotRunning = !paused;
+      appendAudit(
+        'warn',
+        'ADMIN',
+        `${paused ? 'Paused' : 'Resumed'} Ahraxhy trading engines via AI 7: ${String(reason || '').slice(0, 180)}`
+      );
+      saveQuantState();
+      return {
+        ok: true,
+        detail: paused
+          ? 'Ahraxhy Forex & On-Chain engines paused safely.'
+          : 'Ahraxhy Forex & On-Chain engines resumed.',
+      };
+    },
+  });
+
   const extractBearerOrBodyToken = (req: Request): string => {
     const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
     if (authHeader.toLowerCase().startsWith('bearer ')) {

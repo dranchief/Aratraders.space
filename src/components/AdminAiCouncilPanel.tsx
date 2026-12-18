@@ -29,6 +29,7 @@ import {
   Play,
   RefreshCw,
   Scale,
+  Search,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -243,6 +244,27 @@ interface CouncilStatePayload {
     pendingPartnerPayoutsCount: number;
     pendingPartnerPayoutsUsd: number;
     approvedPartners: number;
+  };
+  pendingApprovals?: Array<{
+    id: string;
+    actionType: string;
+    initiatedBy: string;
+    reason: string;
+    status: 'pending' | 'approved' | 'rejected';
+    createdAt: number;
+  }>;
+  providerTelemetry?: {
+    totalCalls: number;
+    totalEstimatedTokens: number;
+    totalEstimatedCostUsd: number;
+    providers: Array<{
+      provider: string;
+      calls: number;
+      successes: number;
+      failures: number;
+      avgLatencyMs: number;
+      estimatedCostUsd: number;
+    }>;
   };
   error?: string;
 }
@@ -662,6 +684,10 @@ export function AdminAiCouncilPanel({
   const [runningHourly, setRunningHourly] = useState(false);
   const [runningZeroErrorSweep, setRunningZeroErrorSweep] = useState(false);
   const [resolvingErrorId, setResolvingErrorId] = useState<string | null>(null);
+  const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null);
+  const [chatSearchQuery, setChatSearchQuery] = useState('');
+  const [chatRoleFilter, setChatRoleFilter] = useState<string>('all');
+  const [sseConnected, setSseConnected] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [lightboxShot, setLightboxShot] = useState<{
     url: string;
@@ -773,8 +799,11 @@ export function AdminAiCouncilPanel({
             if (cloudUi) {
               await fetch('/api/admin/live-ui-config/hydrate', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ firebaseIdToken: idToken, config: cloudUi }),
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${idToken}`,
+                },
+                body: JSON.stringify({ config: cloudUi }),
               });
             }
           } catch {
@@ -783,8 +812,11 @@ export function AdminAiCouncilPanel({
         }
         const res = await fetch('/api/admin/ai-council/state', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ firebaseIdToken: idToken }),
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({}),
         });
         const json = (await res.json()) as CouncilStatePayload;
         if (!res.ok || !json.ok) {
@@ -811,6 +843,53 @@ export function AdminAiCouncilPanel({
     }, 90_000);
     return () => window.clearInterval(timer);
   }, [loadState]);
+
+  // Authenticated SSE real-time push subscription (uses Bearer header, never puts tokens in URLs) (#20, #46)
+  useEffect(() => {
+    if (!fbUser) return;
+    const abortCtrl = new AbortController();
+    let active = true;
+
+    const connectStream = async () => {
+      try {
+        const idToken = await fbUser.getIdToken();
+        const res = await fetch('/api/admin/ai-council/stream', {
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+            Accept: 'text/event-stream',
+          },
+          signal: abortCtrl.signal,
+        });
+        if (!res.ok || !res.body) return;
+        if (active) setSseConnected(true);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (active) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() || '';
+          for (const frame of frames) {
+            if (/^event:\s*(council_updated|approval_queued|approval_resolved)/m.test(frame)) {
+              void loadState(true);
+            }
+          }
+        }
+      } catch {
+        // Fallback polling continues silently
+      } finally {
+        if (active) setSseConnected(false);
+      }
+    };
+
+    void connectStream();
+    return () => {
+      active = false;
+      abortCtrl.abort();
+    };
+  }, [fbUser, loadState]);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
     if (chatEndRef.current) {
@@ -859,9 +938,11 @@ export function AdminAiCouncilPanel({
       } else {
         res = await fetch('/api/admin/ai-council/ceo-message', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
           body: JSON.stringify({
-            firebaseIdToken: idToken,
             message: text,
             targetRoleId: targetRole,
           }),
@@ -935,8 +1016,11 @@ export function AdminAiCouncilPanel({
       const idToken = await fbUser.getIdToken(true);
       const res = await fetch('/api/admin/ai-council/run-roundtable', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ firebaseIdToken: idToken }),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({}),
       });
       const json = (await res.json()) as {
         ok?: boolean;
@@ -983,8 +1067,11 @@ export function AdminAiCouncilPanel({
       const idToken = await fbUser.getIdToken(true);
       const res = await fetch('/api/admin/ai-council/run-hourly-audit', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ firebaseIdToken: idToken }),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({}),
       });
       const json = (await res.json()) as {
         ok?: boolean;
@@ -1030,8 +1117,11 @@ export function AdminAiCouncilPanel({
       const idToken = await fbUser.getIdToken(true);
       const res = await fetch('/api/admin/ai-council/zero-error-sweep', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ firebaseIdToken: idToken }),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({}),
       });
       const json = (await res.json()) as {
         ok?: boolean;
@@ -1079,9 +1169,11 @@ export function AdminAiCouncilPanel({
       const idToken = await fbUser.getIdToken(true);
       const res = await fetch('/api/admin/ai-council/resolve-error', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
         body: JSON.stringify({
-          firebaseIdToken: idToken,
           errorId,
           note: 'Verified & resolved by CEO',
         }),
@@ -1095,6 +1187,68 @@ export function AdminAiCouncilPanel({
     }
   };
 
+  const handleApprovalDecision = async (approvalId: string, decision: 'approve' | 'reject') => {
+    if (!fbUser) return;
+    setResolvingApprovalId(approvalId);
+    try {
+      const idToken = await fbUser.getIdToken(true);
+      const res = await fetch(`/api/admin/ai-council/approvals/${encodeURIComponent(approvalId)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ decision }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        pushToast(json.error || 'Unable to process approval decision.', 'error');
+      } else {
+        pushToast(
+          decision === 'approve'
+            ? isSw
+              ? 'Hatua imeidhinishwa na kutekelezwa.'
+              : 'Action approved and executed.'
+            : isSw
+            ? 'Ombi limekataliwa.'
+            : 'Approval request rejected.',
+          decision === 'approve' ? 'success' : 'info'
+        );
+        onAfterServerAction?.();
+        await loadState(true);
+      }
+    } finally {
+      setResolvingApprovalId(null);
+    }
+  };
+
+  const handleExportChatCsv = () => {
+    const rows = state?.messages || [];
+    if (rows.length === 0) return;
+    const esc = (v: string) => `"${String(v || '').replace(/"/g, '""')}"`;
+    const header = ['Timestamp', 'Sender', 'Role', 'Kind', 'Message', 'Actions'];
+    const lines = [
+      header.join(','),
+      ...rows.map((m) =>
+        [
+          esc(new Date(m.createdAt).toISOString()),
+          esc(m.senderName),
+          esc(m.senderId),
+          esc(m.kind),
+          esc(m.content),
+          esc((m.actionsExecuted || []).join(' | ')),
+        ].join(',')
+      ),
+    ];
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `aratraders-ai7-chat-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const expertsMap = useMemo(
     () => new Map((state?.experts || []).map((e) => [e.id, e])),
     [state?.experts]
@@ -1103,6 +1257,16 @@ export function AdminAiCouncilPanel({
     () => (state?.errors || []).filter((e) => !e.resolved),
     [state?.errors]
   );
+  const filteredMessages = useMemo(() => {
+    const list = state?.messages || [];
+    const q = chatSearchQuery.trim().toLowerCase();
+    return list.filter((m) => {
+      if (chatRoleFilter !== 'all' && m.senderId !== chatRoleFilter) return false;
+      if (!q) return true;
+      const hay = `${m.senderName} ${m.content} ${(m.decisions || []).join(' ')} ${(m.actionsExecuted || []).join(' ')}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [state?.messages, chatSearchQuery, chatRoleFilter]);
 
   const isBusyTyping = sending || runningRoundtable || runningHourly || runningZeroErrorSweep;
 
@@ -1438,6 +1602,97 @@ export function AdminAiCouncilPanel({
                   {state?.actionHistory.length || 0} executed
                 </div>
               </div>
+              {state?.providerTelemetry && (
+                <div className="col-span-2 sm:col-span-4 p-2 rounded-xl bg-white dark:bg-[#202C33] border border-black/5 dark:border-white/5 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[10px] uppercase text-slate-500 font-semibold">
+                    {isSw ? 'Matumizi ya AI & Live Stream' : 'AI Token Telemetry & Live Stream'}
+                  </span>
+                  <span className="font-mono text-[11px] text-[#111B21] dark:text-slate-200">
+                    {state.providerTelemetry.totalCalls} calls · ~{state.providerTelemetry.totalEstimatedTokens.toLocaleString()} tok · ~${state.providerTelemetry.totalEstimatedCostUsd.toFixed(4)} · {sseConnected ? 'SSE Live' : 'Polling'}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* IN-CHAT SEARCH, EXPERT FILTER & CSV EXPORT TOOLBAR (#47) */}
+          <div className="shrink-0 bg-[#EAE5DC] dark:bg-[#141E24] border-b border-black/10 dark:border-white/5 px-2.5 py-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+            <div className="relative flex-1 min-w-[140px]">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={chatSearchQuery}
+                onChange={(e) => setChatSearchQuery(e.target.value)}
+                placeholder={isSw ? 'Tafuta ujumbe wa AI 7...' : 'Search AI 7 chat...'}
+                className="w-full h-7 pl-7 pr-2 rounded-lg bg-white/90 dark:bg-[#202C33] text-[#111B21] dark:text-[#E9EDEF] border border-black/10 dark:border-white/10 text-[11px] focus:outline-none focus:border-[#00A884]"
+              />
+            </div>
+            <select
+              value={chatRoleFilter}
+              onChange={(e) => setChatRoleFilter(e.target.value)}
+              aria-label="Filter by role"
+              className="h-7 px-2 rounded-lg bg-white/90 dark:bg-[#202C33] text-[#111B21] dark:text-[#E9EDEF] border border-black/10 dark:border-white/10 text-[11px]"
+            >
+              <option value="all">{isSw ? 'Wote (AI 7 + CEO)' : 'All Speakers'}</option>
+              <option value="ceo">CEO</option>
+              {(state?.experts || []).map((ex) => (
+                <option key={ex.id} value={ex.id}>
+                  {ex.shortTitle}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={handleExportChatCsv}
+              className="h-7 px-2.5 rounded-lg bg-white/90 dark:bg-[#202C33] hover:bg-white dark:hover:bg-[#2A3942] border border-black/10 dark:border-white/10 text-[#111B21] dark:text-[#E9EDEF] text-[11px] font-semibold inline-flex items-center gap-1"
+            >
+              <Download className="w-3 h-3" />
+              <span>CSV</span>
+            </button>
+          </div>
+
+          {/* TWO-STEP PENDING CEO HIGH-RISK APPROVALS BANNER (#18) */}
+          {state?.pendingApprovals && state.pendingApprovals.length > 0 && (
+            <div className="shrink-0 bg-amber-500/15 border-b border-amber-500/30 px-3 py-2 space-y-1.5">
+              <div className="text-[11px] font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                <ShieldAlert className="w-3.5 h-3.5 text-amber-600 dark:text-amber-300" />
+                <span>
+                  {isSw
+                    ? `Maombi ${state.pendingApprovals.length} ya Hatari Kubwa Yanayosubiri Ruhusa ya CEO:`
+                    : `${state.pendingApprovals.length} High-Risk Action(s) Awaiting CEO Approval:`}
+                </span>
+              </div>
+              {state.pendingApprovals.slice(0, 3).map((apr) => (
+                <div
+                  key={apr.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white/80 dark:bg-[#182229] px-2.5 py-1.5 text-[11px] border border-amber-500/20"
+                >
+                  <div className="min-w-0 flex-1">
+                    <span className="font-mono font-bold text-amber-800 dark:text-amber-300">
+                      {apr.actionType}
+                    </span>{' '}
+                    <span className="text-slate-600 dark:text-slate-300">({apr.initiatedBy}) — {apr.reason}</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={resolvingApprovalId === apr.id}
+                      onClick={() => void handleApprovalDecision(apr.id, 'approve')}
+                      className="h-6 px-2.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10px] disabled:opacity-50"
+                    >
+                      {isSw ? 'Idhinisha' : 'Approve'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={resolvingApprovalId === apr.id}
+                      onClick={() => void handleApprovalDecision(apr.id, 'reject')}
+                      className="h-6 px-2.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-bold text-[10px] disabled:opacity-50"
+                    >
+                      {isSw ? 'Kataa' : 'Reject'}
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
           )}
 
@@ -1512,7 +1767,7 @@ export function AdminAiCouncilPanel({
                 </div>
               )}
 
-              {(state?.messages || []).map((msg, idx, list) => {
+              {filteredMessages.map((msg, idx, list) => {
                 const isCeo = msg.senderType === 'ceo';
                 const expert =
                   msg.senderType === 'ai_expert'

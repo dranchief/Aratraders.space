@@ -36,6 +36,7 @@ import {
 } from './src/db/botRepository.ts';
 import {
   AI_EXPERT_COUNCIL,
+  executeApprovedCouncilAction,
   getGlobalActivityFeed,
   getLiveLegalPolicy,
   handleCeoCouncilMessage,
@@ -53,6 +54,13 @@ import {
   type CouncilActionParams,
   type SystemTelemetrySnapshot,
 } from './server/aiCouncilEngine.ts';
+import {
+  checkAiCouncilRateLimit,
+  getProviderTelemetrySnapshot,
+  listPendingCouncilActions,
+  searchCouncilArchive,
+  subscribeCouncilSse,
+} from './server/aiCouncilHardeningCore.ts';
 import {
   applyLiveUiConfigPatch,
   buildAndRestartLiveServer,
@@ -21137,6 +21145,8 @@ app.post('/api/admin/ai-council/state', async (req, res) => {
     workspaceCodeEditable: isWorkspaceCodeEditable(),
     recentCodeEdits: getWorkspaceCodeEditLog(),
     platformFeeOverrides: getPlatformFeeOverrides(),
+    providerTelemetry: getProviderTelemetrySnapshot(),
+    pendingApprovals: listPendingCouncilActions(true),
   });
 });
 
@@ -21145,6 +21155,16 @@ app.post('/api/admin/ai-council/ceo-message', async (req, res) => {
   const admin = await requireFounderAdmin(req, res);
   if (!admin) return;
 
+  const rate = checkAiCouncilRateLimit(`ceo:${admin.email}`, 20);
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSec));
+    res.status(429).json({
+      ok: false,
+      error: `Too many AI 7 requests. Please wait ${rate.retryAfterSec}s before sending another command.`,
+    });
+    return;
+  }
+
   await syncGlobalFirestoreIntoServerStores(admin.idToken, false, { req });
 
   const body = (req.body || {}) as {
@@ -21152,8 +21172,8 @@ app.post('/api/admin/ai-council/ceo-message', async (req, res) => {
     targetRoleId?: AiExpertRoleId | 'all';
   };
   const msg = String(body.message || '').trim();
-  if (!msg || msg.length > 1500) {
-    res.status(400).json({ ok: false, error: 'Enter a CEO message between 1 and 1500 characters.' });
+  if (!msg || msg.length > 8000) {
+    res.status(400).json({ ok: false, error: 'Enter a CEO message between 1 and 8000 characters.' });
     return;
   }
 
@@ -21165,7 +21185,7 @@ app.post('/api/admin/ai-council/ceo-message', async (req, res) => {
   if (!result.ok) {
     res.status(502).json({
       ok: false,
-      error: result.error || 'Gemini AI Council could not complete the executive response.',
+      error: result.error || 'AI Council could not complete the executive response.',
       ceoMessage: result.ceoMessage,
     });
     return;
@@ -21209,6 +21229,16 @@ app.post('/api/admin/ai-council/ceo-message-upload', async (req, res) => {
   const admin = await requireFounderAdmin(req, res);
   if (!admin) return;
 
+  const rate = checkAiCouncilRateLimit(`ceo-upload:${admin.email}`, 12);
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSec));
+    res.status(429).json({
+      ok: false,
+      error: `Upload rate limit reached. Retry in ${rate.retryAfterSec}s.`,
+    });
+    return;
+  }
+
   await syncGlobalFirestoreIntoServerStores(admin.idToken, false, { req });
 
   await new Promise<void>((resolve) => {
@@ -21251,9 +21281,9 @@ app.post('/api/admin/ai-council/ceo-message-upload', async (req, res) => {
       });
       return;
     }
-    if (msg.length > 1500) {
+    if (msg.length > 8000) {
       cleanupTempUploadedFiles(uploadedFiles);
-      res.status(400).json({ ok: false, error: 'Message must be 1500 characters or fewer.' });
+      res.status(400).json({ ok: false, error: 'Message must be 8000 characters or fewer.' });
       return;
     }
 
@@ -21369,6 +21399,91 @@ app.post('/api/admin/ai-council/resolve-error', async (req, res) => {
   target.resolvedAt = Date.now();
   writeAiCouncilStore(store);
   res.status(200).json({ ok: true, error: target });
+});
+
+// Real-time authenticated SSE push stream for AI 7 CEO Council (#46)
+app.get('/api/admin/ai-council/stream', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  const admin = await requireFounderAdmin(req, res);
+  if (!admin) return;
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, ts: Date.now() })}\n\n`);
+
+  const unsubscribe = subscribeCouncilSse((evt) => {
+    try {
+      res.write(`event: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`);
+    } catch {
+      // client closed
+    }
+  });
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(`: ping ${Date.now()}\n\n`);
+    } catch {
+      // client closed
+    }
+  }, 25_000);
+  keepAlive.unref();
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    unsubscribe();
+  });
+});
+
+// Two-step CEO Approve / Reject for queued high-risk autonomous AI 7 actions (#18)
+app.post('/api/admin/ai-council/approvals/:id', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const admin = await requireFounderAdmin(req, res);
+  if (!admin) return;
+
+  const approvalId = String(req.params.id || '').trim();
+  const body = (req.body || {}) as { decision?: 'approve' | 'reject' };
+  const decision = body.decision === 'reject' ? 'reject' : 'approve';
+  const result = await executeApprovedCouncilAction({
+    approvalId,
+    decision,
+    ceoEmail: admin.email,
+  });
+  if (!result.ok) {
+    res.status(400).json(result);
+    return;
+  }
+  if (result.executedSummaries.length > 0) {
+    await syncRecentAdminMutationsToFirestoreRest(admin.idToken, admin.email);
+  }
+  res.status(200).json(result);
+});
+
+// Search live + archived JSONL AI 7 chat history (#8, #47)
+app.get('/api/admin/ai-council/archive-search', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const admin = await requireFounderAdmin(req, res);
+  if (!admin) return;
+
+  const q = String(req.query.q || '').trim();
+  const senderId = String(req.query.senderId || '').trim();
+  const limit = Math.max(1, Math.min(200, Number(req.query.limit || 60) || 60));
+  const archived = searchCouncilArchive({ query: q, senderId, limit });
+  const live = readAiCouncilStore().messages.filter((m) => {
+    if (senderId && senderId !== 'all' && m.senderId !== senderId) return false;
+    if (q) {
+      const hay = `${m.senderName} ${m.content} ${(m.decisions || []).join(' ')}`.toLowerCase();
+      return hay.includes(q.toLowerCase());
+    }
+    return true;
+  });
+  res.status(200).json({
+    ok: true,
+    liveCount: live.length,
+    archivedCount: archived.length,
+    results: [...live.slice(-limit).reverse(), ...archived].slice(0, limit),
+  });
 });
 
 // Lightweight rate-limited browser runtime error reporter so the 7 AI experts detect & fix UI bugs automatically

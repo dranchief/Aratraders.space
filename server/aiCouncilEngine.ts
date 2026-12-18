@@ -6,6 +6,7 @@ import {
   cleanupRemoteGeminiFiles,
   cleanupTempUploadedFiles,
   prepareCouncilMediaParts,
+  sweepOrphanedCouncilTempUploads,
   type CouncilMessageAttachment,
   type UploadedCouncilFileInput,
 } from './councilFileAnalyzer.ts';
@@ -17,6 +18,7 @@ import {
 import {
   applyLiveUiConfigPatch,
   buildAndRestartLiveServer,
+  buildAndRestartLiveServerAsync,
   DEFAULT_SERVER_VISUAL_EFFECTS,
   editWorkspaceSourceFile,
   getLiveSystemUiConfigOnServer,
@@ -50,7 +52,35 @@ import {
   getPrimaryAiProviderPreference,
   hasAnyConfiguredAiProvider,
   hasAnyExternalOpenAiCompatibleProvider,
+  repairLooseJsonString,
+  type ExternalVisionImage,
 } from './multiAiProvider.ts';
+import {
+  dispatchEmergencyAlert,
+  readAtomicJsonSafe,
+  writeAtomicJsonSafe,
+} from './ahraxhyReliabilityCore.ts';
+import {
+  appendMessagesToCouncilArchive,
+  broadcastCouncilSseEvent,
+  buildExecutiveMemoryPromptBlock,
+  enqueueCeoCouncilSerial,
+  getAhraxhyCouncilControlHooks,
+  getProviderTelemetrySnapshot,
+  HIGH_RISK_APPROVAL_ACTIONS,
+  isExplicitCeoDestructiveDirectiveSafe,
+  isProviderCoolingDown,
+  isRoleAuthorizedForCouncilAction,
+  listPendingCouncilActions,
+  queuePendingCouncilAction,
+  recordExecutiveMemoryNote,
+  recordProviderFailure,
+  recordProviderSuccess,
+  updatePendingCouncilActionStatus,
+  withCouncilProcessLock,
+  wrapUntrustedTelemetryBlock,
+  type PendingCouncilApproval,
+} from './aiCouncilHardeningCore.ts';
 
 export type {
   CouncilMessageAttachment,
@@ -362,7 +392,11 @@ export type AllowedSelfHealingActionType =
   | 'run_full_diagnostics'
   | 'run_council_self_heal'
   | 'run_auto_recovery'
-  | 'trigger_zero_error_sweep';
+  | 'trigger_zero_error_sweep'
+  // Direct Ahraxhy Quant Bot Governance Controls
+  | 'inspect_ahraxhy_bot'
+  | 'toggle_ahraxhy_kill_switch'
+  | 'pause_ahraxhy_engines';
 
 export interface CouncilActionParams {
   partnerId?: string;
@@ -467,6 +501,9 @@ export interface CouncilActionParams {
   triggerCelebration?: boolean;
   celebrationMessage?: string;
   clearCustomCss?: boolean;
+  // Ahraxhy Bot direct control parameters
+  ahraxhyKillSwitchActive?: boolean;
+  ahraxhyPaused?: boolean;
 }
 
 export interface AiCouncilRuntimeConfig {
@@ -670,10 +707,12 @@ const AI_COUNCIL_FILE = path.join(AI_COUNCIL_DATA_DIR, 'safewallet-ai-council.js
 
 const ROUNDTABLE_INTERVAL_MS = 10 * 60 * 1000; // Every 10 minutes (24/7)
 const HOURLY_AUDIT_INTERVAL_MS = 60 * 60 * 1000; // Every 1 hour (24/7)
-const GEMINI_COUNCIL_MODEL = 'gemini-4-hydrogen';
-const GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+const GEMINI_COUNCIL_MODEL =
+  (process.env.GEMINI_COUNCIL_MODEL || '').trim() || 'gemini-4-hydrogen';
+const GEMINI_FALLBACK_MODEL =
+  (process.env.GEMINI_FALLBACK_MODEL || '').trim() || 'gemini-3.5-flash-lite';
 
-const STALE_LOCK_RECOVERY_MS = 120_000; // Auto-recover any stuck AI mutex after 2 minutes
+const STALE_LOCK_RECOVERY_MS = 300_000; // Auto-recover any stuck AI mutex after 5 minutes (safe for long builds/sweeps)
 
 let councilHostHooks: CouncilHostHooks | null = null;
 let roundtableInFlight = false;
@@ -715,42 +754,42 @@ function createDefaultLegalPolicy(now: number): SafeWalletLegalPolicy {
   return {
     version: '1.0',
     effectiveDate,
-    title: 'SafeWallet Privacy Policy & Terms of Governance',
+    title: 'Aratraders Privacy Policy & Terms of Governance',
     summary:
       'Institutional policy governing non-custodial wallet privacy, strictly verified real-funds settlement, SW88 card controls, partner API compliance, and proportional anti-fraud enforcement.',
     privacyPolicy: [
       '1. NON-CUSTODIAL PRIVATE KEYS & DATA MINIMIZATION',
-      'SafeWallet never stores, transmits, or has access to your private keys or 12/24-word recovery seed phrases. Recovery phrases remain strictly encrypted on your device.',
+      'Aratraders never stores, transmits, or has access to your private keys or 12/24-word recovery seed phrases. Recovery phrases remain strictly encrypted on your device.',
       '',
       '2. OPERATIONAL & COMPLIANCE DATA',
-      'To protect users and global partners against fraud, SafeWallet records public wallet addresses, SW88 card settlement ledgers, verified on-chain transaction hashes, partner business KYC details, and security audit logs.',
+      'To protect users and global partners against fraud, Aratraders records public wallet addresses, SW88 card settlement ledgers, verified on-chain transaction hashes, partner business KYC details, and security audit logs.',
       '',
       '3. PERMANENT DELETION & ADMIN SECURITY ARCHIVE',
       'When a user or partner deletes a card or partner record, it is permanently removed from their account and transferred to the encrypted Founder Admin security archive (Admin Trash) for regulatory audit, dispute resolution, and anti-fraud protection.',
       '',
       '4. ZERO SYNTHETIC OR DEMO FUNDS',
-      'SafeWallet operates strictly on verified real on-chain deposits and real partner settlements. No simulated or artificial balances are issued.',
+      'Aratraders operates strictly on verified real on-chain deposits and real partner settlements. No simulated or artificial balances are issued.',
     ].join('\n'),
     termsOfService: [
       '1. REAL-FUNDS SETTLEMENT & CARD GOVERNANCE',
       'All SW88 USD Broker Cards, card-to-card transfers, and partner payouts settle exclusively against verified real balances and configured VIP limits.',
       '',
       '2. PROPORTIONAL ENFORCEMENT & INSTANT RULINGS',
-      'SafeWallet reserves the right to issue immediate proportional compliance measures — ranging from formal warnings and limit reductions to card freezes, wallet restrictions, or permanent removal — whenever fraud, velocity abuse, unauthorized API replay, or policy violations occur.',
+      'Aratraders reserves the right to issue immediate proportional compliance measures — ranging from formal warnings and limit reductions to card freezes, wallet restrictions, or permanent removal — whenever fraud, velocity abuse, unauthorized API replay, or policy violations occur.',
       '',
       '3. PARTNER API & SETTLEMENT SOURCE INTEGRITY',
-      'Approved partners must maintain accurate SAFEWALLET_SETTLEMENT_SOURCE configurations, protect live sw_live_v2 API credentials, and honor verified payout settlements.',
+      'Approved partners must maintain accurate settlement source configurations, protect live API credentials, and honor verified payout settlements.',
       '',
       '4. POLICY UPDATES',
-      'SafeWallet Compliance & Governance updates this policy as regulatory, security, or platform requirements evolve. All revisions take effect immediately upon publication.',
+      'Aratraders Compliance & Governance updates this policy as regulatory, security, or platform requirements evolve. All revisions take effect immediately upon publication.',
     ].join('\n'),
     updatedBy: 'chief_compliance',
-    changeNote: 'Initial institutional SafeWallet Privacy Policy & Terms of Governance.',
+    changeNote: 'Initial institutional Aratraders Privacy Policy & Terms of Governance.',
     updatedAt: now,
     history: [
       {
         version: '1.0',
-        changeNote: 'Initial institutional SafeWallet Privacy Policy & Terms of Governance.',
+        changeNote: 'Initial institutional Aratraders Privacy Policy & Terms of Governance.',
         updatedBy: 'chief_compliance',
         updatedAt: now,
       },
@@ -801,13 +840,12 @@ export function getLiveLegalPolicy(): SafeWalletLegalPolicy {
 }
 
 export function readAiCouncilStore(): AiCouncilStoreData {
+  const def = createDefaultStore();
   try {
-    if (!fs.existsSync(AI_COUNCIL_FILE)) {
-      return createDefaultStore();
+    const parsed = readAtomicJsonSafe<Partial<AiCouncilStoreData> | null>(AI_COUNCIL_FILE, null);
+    if (!parsed || typeof parsed !== 'object') {
+      return def;
     }
-    const raw = fs.readFileSync(AI_COUNCIL_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<AiCouncilStoreData>;
-    const def = createDefaultStore();
     return {
       messages: Array.isArray(parsed.messages) ? parsed.messages.slice(-250) : def.messages,
       errors: Array.isArray(parsed.errors) ? parsed.errors.slice(0, 120) : def.errors,
@@ -844,32 +882,47 @@ export function readAiCouncilStore(): AiCouncilStoreData {
       },
     };
   } catch {
-    // Self-heal corrupted AI Council JSON store automatically from verified backup or clean defaults
     try {
       const repair = verifyAndHealJsonStores();
-      if (repair.repairedFiles.includes('safewallet-ai-council.json') && fs.existsSync(AI_COUNCIL_FILE)) {
-        const recoveredRaw = fs.readFileSync(AI_COUNCIL_FILE, 'utf-8');
-        const recoveredParsed = JSON.parse(recoveredRaw) as Partial<AiCouncilStoreData>;
-        const def = createDefaultStore();
-        return {
-          ...def,
-          ...recoveredParsed,
-          schedule: {
-            ...def.schedule,
-            ...(recoveredParsed.schedule || {}),
-            selfHealRecoveriesCount: ((recoveredParsed.schedule?.selfHealRecoveriesCount || 0) + 1),
-          },
-        };
+      if (repair.repairedFiles.includes('safewallet-ai-council.json')) {
+        const recovered = readAtomicJsonSafe<Partial<AiCouncilStoreData> | null>(AI_COUNCIL_FILE, null);
+        if (recovered && typeof recovered === 'object') {
+          return {
+            ...def,
+            ...recovered,
+            schedule: {
+              ...def.schedule,
+              ...(recovered.schedule || {}),
+              selfHealRecoveriesCount: (recovered.schedule?.selfHealRecoveriesCount || 0) + 1,
+            },
+          };
+        }
       }
     } catch {
       // fall through to clean default store
     }
-    return createDefaultStore();
+    return def;
   }
 }
 
 export function writeAiCouncilStore(data: AiCouncilStoreData): void {
   fs.mkdirSync(AI_COUNCIL_DATA_DIR, { recursive: true });
+  // Archive any overflow messages beyond the 250 active window into append-only JSONL so history is never lost (#8)
+  if (Array.isArray(data.messages) && data.messages.length > 250) {
+    const overflow = data.messages.slice(0, data.messages.length - 250);
+    appendMessagesToCouncilArchive(
+      overflow.map((m) => ({
+        id: m.id,
+        senderId: m.senderId,
+        senderName: m.senderName,
+        kind: m.kind,
+        content: m.content,
+        decisions: m.decisions,
+        actionsExecuted: m.actionsExecuted,
+        createdAt: m.createdAt,
+      }))
+    );
+  }
   const trimmed: AiCouncilStoreData = {
     ...data,
     messages: data.messages.slice(-250),
@@ -878,9 +931,14 @@ export function writeAiCouncilStore(data: AiCouncilStoreData): void {
     userVerdicts: (data.userVerdicts || []).slice(0, 150),
     globalActivityFeed: (data.globalActivityFeed || []).slice(0, 150),
   };
-  const tmpFile = `${AI_COUNCIL_FILE}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(trimmed, null, 2), 'utf-8');
-  fs.renameSync(tmpFile, AI_COUNCIL_FILE);
+  writeAtomicJsonSafe(AI_COUNCIL_FILE, trimmed, { keepBackup: true });
+  broadcastCouncilSseEvent('council_updated', {
+    messageCount: trimmed.messages.length,
+    lastMessageId: trimmed.messages[trimmed.messages.length - 1]?.id || null,
+    unresolvedErrors: trimmed.errors.filter((e) => !e.resolved).length,
+    pendingApprovals: listPendingCouncilActions(true).length,
+    lastModel: trimmed.schedule.lastGeminiModel || null,
+  });
 }
 
 function getCouncilGeminiClient(): GoogleGenAI | null {
@@ -968,21 +1026,24 @@ function parseCouncilJsonOutput(rawText: string): ParsedCouncilOutput {
   }
 
   for (const cand of candidates) {
-    try {
-      const parsed = JSON.parse(cand) as Partial<ParsedCouncilOutput>;
-      if (parsed && typeof parsed === 'object') {
-        return {
-          sessionSummary: String(parsed.sessionSummary || 'Executive analysis complete.'),
-          dialogue: Array.isArray(parsed.dialogue) ? parsed.dialogue : [],
-          decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
-          actions: Array.isArray(parsed.actions) ? parsed.actions : [],
-        };
+    const repaired = repairLooseJsonString(cand);
+    for (const attempt of [cand, repaired]) {
+      try {
+        const parsed = JSON.parse(attempt) as Partial<ParsedCouncilOutput>;
+        if (parsed && typeof parsed === 'object') {
+          return {
+            sessionSummary: String(parsed.sessionSummary || 'Executive analysis complete.'),
+            dialogue: Array.isArray(parsed.dialogue) ? parsed.dialogue : [],
+            decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
+            actions: Array.isArray(parsed.actions) ? parsed.actions : [],
+          };
+        }
+      } catch {
+        // try next recovery candidate
       }
-    } catch {
-      // try next recovery candidate
     }
   }
-  throw new Error('Malformed JSON returned by Gemini model.');
+  throw new Error('Malformed JSON returned by AI model.');
 }
 
 function extractPlainTextFromContents(contents: string | Part[]): {
@@ -1016,30 +1077,36 @@ async function generateCouncilContentWithRetry(params: {
   ai: GoogleGenAI | null;
   contents: string | Part[];
   primaryThinkingLevel: ThinkingLevel;
+  externalVisionImages?: ExternalVisionImage[];
 }): Promise<{ text: string; parsed: ParsedCouncilOutput; modelUsed: string }> {
   const systemInstruction = buildCouncilSystemPrompt();
   const { textPrompt, hasBinaryMedia } = extractPlainTextFromContents(params.contents);
+  const visionImages = Array.isArray(params.externalVisionImages) ? params.externalVisionImages : [];
   const pref = getPrimaryAiProviderPreference();
   const hasExternalFallback = hasAnyExternalOpenAiCompatibleProvider();
+  const geminiCooling = isProviderCoolingDown('gemini').coolingDown;
   const preferExternalFirst =
-    !hasBinaryMedia &&
+    (!hasBinaryMedia || visionImages.length > 0 || !params.ai) &&
     hasExternalFallback &&
     (pref === 'groq' ||
+      pref === 'cloudflare' ||
       pref === 'openrouter' ||
       pref === 'xai' ||
       pref === 'deepseek' ||
       pref === 'openai' ||
-      !params.ai);
+      !params.ai ||
+      geminiCooling);
 
   let lastError: unknown = new Error('AI Council request did not complete.');
   let externalError: unknown = null;
 
-  // Path A: Run OpenAI-compatible provider (Groq / OpenRouter / xAI / DeepSeek / OpenAI) FIRST when preferred or when Gemini is not configured
+  // Path A: Run OpenAI-compatible provider (Groq / Cloudflare / OpenRouter / xAI / DeepSeek / OpenAI) FIRST when preferred, cooling down, or when Gemini is not configured
   if (preferExternalFirst) {
     try {
       const ext = await generateCouncilJsonViaOpenAiCompatibleFailover({
         systemInstruction,
         userPrompt: textPrompt,
+        images: visionImages,
       });
       const parsed = parseCouncilJsonOutput(ext.text);
       return { text: ext.text, parsed, modelUsed: ext.modelUsed };
@@ -1052,7 +1119,7 @@ async function generateCouncilContentWithRetry(params: {
     }
   }
 
-  // Path B: Try Google Gemini (with fast failover to fallback model)
+  // Path B: Try Google Gemini (with fast failover to fallback model + circuit breaker telemetry)
   if (params.ai) {
     const attempts: Array<{ model: string; thinkingLevel?: ThinkingLevel; delayBeforeMs: number }> = hasExternalFallback
       ? [
@@ -1070,6 +1137,7 @@ async function generateCouncilContentWithRetry(params: {
       if (step.delayBeforeMs > 0) {
         await sleepMs(step.delayBeforeMs);
       }
+      const startedAt = Date.now();
       try {
         const response = await params.ai.models.generateContent({
           model: step.model,
@@ -1086,9 +1154,19 @@ async function generateCouncilContentWithRetry(params: {
           throw new Error(`Empty response from ${step.model}`);
         }
         const parsed = parseCouncilJsonOutput(text);
+        recordProviderSuccess({
+          provider: 'gemini',
+          inputChars: systemInstruction.length + textPrompt.length,
+          outputChars: text.length,
+          latencyMs: Date.now() - startedAt,
+        });
         return { text, parsed, modelUsed: step.model };
       } catch (err) {
         lastError = err;
+        recordProviderFailure({
+          provider: 'gemini',
+          errorMessage: err instanceof Error ? err.message : String(err || 'Gemini request failed'),
+        });
         const errMsg = err instanceof Error ? err.message.toLowerCase() : String(err || '').toLowerCase();
         const recoverableModelOrParseError =
           isTransientGeminiOverloadError(err) ||
@@ -1104,11 +1182,12 @@ async function generateCouncilContentWithRetry(params: {
     }
   }
 
-  // Path C: Automatic Failover to Groq / OpenRouter / DeepSeek / OpenAI whenever Gemini hits a spike or quota cap
+  // Path C: Automatic Failover to Groq / Cloudflare / OpenRouter / DeepSeek / OpenAI whenever Gemini hits a spike or quota cap
   if (!preferExternalFirst && hasExternalFallback) {
     const ext = await generateCouncilJsonViaOpenAiCompatibleFailover({
       systemInstruction,
       userPrompt: textPrompt,
+      images: visionImages,
     });
     const parsed = parseCouncilJsonOutput(ext.text);
     return { text: ext.text, parsed, modelUsed: ext.modelUsed };
@@ -1183,6 +1262,15 @@ export function recordLiveSystemError(input: {
       });
     }
     writeAiCouncilStore(store);
+
+    // Out-of-band Emergency Alert (Telegram / Webhook) on critical production incidents (#48)
+    if (severity === 'critical') {
+      void dispatchEmergencyAlert({
+        severity: 'critical',
+        title: `AI 7 Critical Alert (${cleanCode})`,
+        message: `${cleanEndpoint} -> HTTP ${input.statusCode}: ${cleanMsg}`,
+      });
+    }
 
     // Deterministic immediate self-healing when critical runtime drift occurs (rate-limited to once per 2 min)
     if (
@@ -1872,6 +1960,9 @@ const VALID_ACTION_TYPES = new Set<AllowedSelfHealingActionType>([
   'run_council_self_heal',
   'run_auto_recovery',
   'trigger_zero_error_sweep',
+  'inspect_ahraxhy_bot',
+  'toggle_ahraxhy_kill_switch',
+  'pause_ahraxhy_engines',
 ]);
 
 const VALID_SCREENSHOT_VIEWS = new Set<LiveScreenshotViewType>([
@@ -1934,16 +2025,18 @@ const MUTATING_COUNCIL_ACTIONS = new Set<AllowedSelfHealingActionType>([
 ]);
 
 function isExplicitCeoDestructiveDirective(message: string): boolean {
-  const lower = String(message || '').toLowerCase();
-  return /\b(delete|remove|purge|destroy|terminate|wipe|trash|futa|ondoa|haribu|angamiza)\b/i.test(
-    lower
-  );
+  return isExplicitCeoDestructiveDirectiveSafe(message);
 }
 
 function executeCouncilActions(
   store: AiCouncilStoreData,
   actions: ParsedCouncilOutput['actions'],
-  options?: { allowWorkspaceCode?: boolean; allowDestructiveCeoCommand?: boolean }
+  options?: {
+    allowWorkspaceCode?: boolean;
+    allowDestructiveCeoCommand?: boolean;
+    isDirectCeoCommand?: boolean;
+    bypassApprovalQueue?: boolean;
+  }
 ): {
   executedSummaries: string[];
   blockedSummaries: string[];
@@ -1993,14 +2086,10 @@ function executeCouncilActions(
       ? (act.initiatedBy as AiExpertRoleId)
       : 'coo_orchestrator';
 
-    // STRICT ZERO-DATA-LOSS GUARD: Block any destructive delete/purge unless explicitly ordered by CEO!
-    const isDestructiveVerdict =
-      actionType === 'issue_user_verdict' && act.verdictAction === 'terminate_and_trash';
-    if (
-      (DESTRUCTIVE_COUNCIL_ACTIONS.has(actionType) || isDestructiveVerdict) &&
-      !options?.allowDestructiveCeoCommand
-    ) {
-      const blockedDetails = `ZERO-DATA-LOSS GUARD: Blocked "${actionType}" because destructive deletion requires an explicit CEO delete/purge command.`;
+    // STRICT PER-EXPERT RBAC MATRIX (#19): Prevent cross-department unauthorized actions
+    const rbacCheck = isRoleAuthorizedForCouncilAction(initiator, actionType);
+    if (!rbacCheck.allowed) {
+      const blockedDetails = rbacCheck.reason || `RBAC denied ${initiator} -> ${actionType}`;
       store.actionHistory.unshift({
         id: `act_${randomBytes(5).toString('hex')}`,
         actionType,
@@ -2010,6 +2099,55 @@ function executeCouncilActions(
         details: blockedDetails,
         createdAt: Date.now(),
       });
+      blockedSummaries.push(`${actionType} (${initiator}): ${blockedDetails}`);
+      continue;
+    }
+
+    // STRICT ZERO-DATA-LOSS GUARD (#17): Block any destructive delete/purge unless explicitly ordered by CEO!
+    const isDestructiveVerdict =
+      actionType === 'issue_user_verdict' && act.verdictAction === 'terminate_and_trash';
+    if (
+      (DESTRUCTIVE_COUNCIL_ACTIONS.has(actionType) || isDestructiveVerdict) &&
+      !options?.allowDestructiveCeoCommand
+    ) {
+      const blockedDetails = `ZERO-DATA-LOSS GUARD: Blocked "${actionType}" because destructive deletion requires an explicit CEO delete/purge command (or CEO Approval Queue confirmation).`;
+      store.actionHistory.unshift({
+        id: `act_${randomBytes(5).toString('hex')}`,
+        actionType,
+        initiatedBy: initiator,
+        reason: String(act.reason || '').slice(0, 220),
+        outcome: 'blocked',
+        details: blockedDetails,
+        createdAt: Date.now(),
+      });
+      blockedSummaries.push(`${actionType} (${initiator}): ${blockedDetails}`);
+      continue;
+    }
+
+    // TWO-STEP HIGH-RISK APPROVAL QUEUE (#18): Autonomous background passes queue high-risk actions for CEO Approve/Reject
+    if (
+      !options?.isDirectCeoCommand &&
+      !options?.bypassApprovalQueue &&
+      HIGH_RISK_APPROVAL_ACTIONS.has(actionType)
+    ) {
+      const queued = queuePendingCouncilAction({
+        actionType,
+        initiatedBy: initiator,
+        reason: String(act.reason || `Autonomous request for ${actionType}`),
+        actionParams: { ...act } as Record<string, unknown>,
+      });
+      broadcastCouncilSseEvent('approval_queued', { approval: queued });
+      const details = `PENDING CEO APPROVAL (${queued.id}): High-risk autonomous action "${actionType}" was queued safely for your Approve/Reject confirmation.`;
+      store.actionHistory.unshift({
+        id: `act_${randomBytes(5).toString('hex')}`,
+        actionType,
+        initiatedBy: initiator,
+        reason: String(act.reason || '').slice(0, 220),
+        outcome: 'blocked',
+        details,
+        createdAt: Date.now(),
+      });
+      blockedSummaries.push(`${actionType} (${initiator}): ${details}`);
       continue;
     }
 
@@ -2552,13 +2690,68 @@ function executeCouncilActions(
           if (editRes.backupId) {
             editedBackupIds.push(editRes.backupId);
           }
+          if (editRes.diffPreview) {
+            inspectedCodeResults.push(`CODE DIFF (${resolvedFilePath}):\n${editRes.diffPreview}`);
+          }
           councilHostHooks.executeAction('edit_workspace_code', act, initiator);
         } else {
           diagnosticFeedback.push(`EDIT FAILED (${resolvedFilePath || 'unknown'}): ${editRes.details}`);
         }
         outcome = {
           outcome: editRes.ok ? 'executed' : 'blocked',
-          details: editRes.details,
+          details: editRes.diffPreview
+            ? `${editRes.details}\n${editRes.diffPreview.slice(0, 400)}`
+            : editRes.details,
+        };
+      }
+    } else if (actionType === 'inspect_ahraxhy_bot') {
+      const hooks = getAhraxhyCouncilControlHooks();
+      if (!hooks) {
+        outcome = { outcome: 'blocked', details: 'Ahraxhy Quant Bot hooks are not initialized yet.' };
+      } else {
+        const sum = hooks.getAhraxhySummary();
+        inspectedCodeResults.push(`AHRAXHY QUANT BOT LIVE TELEMETRY:\n${JSON.stringify(sum, null, 2)}`);
+        outcome = {
+          outcome: 'executed',
+          details: `Ahraxhy Bot inspected: killSwitch=${sum.killSwitchActive}, forex=${sum.forexEngineEnabled}, onchain=${sum.onchainEngineEnabled}, openPositions=${sum.openPositionsCount}, forexEquity=$${sum.forexEquityUsd.toFixed(2)}, realizedPnL=$${sum.realizedPnlUsd.toFixed(2)}, wsConnected=${sum.wsConnected}.`,
+        };
+      }
+    } else if (actionType === 'toggle_ahraxhy_kill_switch') {
+      const hooks = getAhraxhyCouncilControlHooks();
+      if (!hooks) {
+        outcome = { outcome: 'blocked', details: 'Ahraxhy Quant Bot hooks are not initialized yet.' };
+      } else {
+        const active =
+          typeof act.ahraxhyKillSwitchActive === 'boolean'
+            ? act.ahraxhyKillSwitchActive
+            : typeof act.enabled === 'boolean'
+            ? act.enabled
+            : true;
+        const reasonText = String(act.reason || `AI 7 (${initiator}) emergency kill-switch toggle`);
+        void hooks.setAhraxhyKillSwitch(active, reasonText);
+        outcome = {
+          outcome: 'executed',
+          details: `Ahraxhy Bot Kill-Switch set to ${active ? 'ACTIVE (TRADING HALTED)' : 'CLEARED (RESUMED)'} — ${reasonText}.`,
+        };
+      }
+    } else if (actionType === 'pause_ahraxhy_engines') {
+      const hooks = getAhraxhyCouncilControlHooks();
+      if (!hooks) {
+        outcome = { outcome: 'blocked', details: 'Ahraxhy Quant Bot hooks are not initialized yet.' };
+      } else {
+        const paused =
+          typeof act.ahraxhyPaused === 'boolean'
+            ? act.ahraxhyPaused
+            : typeof act.enabled === 'boolean'
+            ? !act.enabled
+            : true;
+        const res = hooks.setAhraxhyEnginesPaused(
+          paused,
+          String(act.reason || `AI 7 (${initiator}) engine pause toggle`)
+        );
+        outcome = {
+          outcome: res.ok ? 'executed' : 'blocked',
+          details: res.detail,
         };
       }
     } else if (actionType === 'deploy_live_build_restart') {
@@ -2753,6 +2946,69 @@ function executeCouncilActions(
   };
 }
 
+export async function executeApprovedCouncilAction(params: {
+  approvalId: string;
+  decision: 'approve' | 'reject';
+  ceoEmail: string;
+}): Promise<{
+  ok: boolean;
+  approval?: PendingCouncilApproval;
+  executedSummaries: string[];
+  error?: string;
+}> {
+  const pendingList = listPendingCouncilActions(false);
+  const target = pendingList.find((item) => item.id === params.approvalId);
+  if (!target) {
+    return { ok: false, executedSummaries: [], error: 'Pending approval request not found.' };
+  }
+  if (target.status !== 'pending') {
+    return {
+      ok: false,
+      approval: target,
+      executedSummaries: [],
+      error: `Approval request already ${target.status}.`,
+    };
+  }
+
+  if (params.decision === 'reject') {
+    const updated = updatePendingCouncilActionStatus({
+      id: target.id,
+      status: 'rejected',
+      resolvedBy: params.ceoEmail,
+      executionSummary: `Rejected by CEO (${params.ceoEmail}).`,
+    });
+    broadcastCouncilSseEvent('approval_resolved', { approval: updated });
+    return { ok: true, approval: updated || target, executedSummaries: [] };
+  }
+
+  const store = readAiCouncilStore();
+  const actionPayload = {
+    ...(target.params as CouncilActionParams),
+    actionType: target.actionType,
+    initiatedBy: target.initiatedBy,
+    reason: target.reason,
+  };
+  const res = executeCouncilActions(store, [actionPayload], {
+    allowWorkspaceCode: true,
+    allowDestructiveCeoCommand: true,
+    isDirectCeoCommand: true,
+    bypassApprovalQueue: true,
+  });
+  const summary =
+    res.executedSummaries.join(' | ') ||
+    res.blockedSummaries.join(' | ') ||
+    'Approved action completed.';
+  const updated = updatePendingCouncilActionStatus({
+    id: target.id,
+    status: 'approved',
+    resolvedBy: params.ceoEmail,
+    executionSummary: summary,
+  });
+  writeAiCouncilStore(store);
+  broadcastCouncilSseEvent('approval_resolved', { approval: updated });
+  return { ok: true, approval: updated || target, executedSummaries: res.executedSummaries };
+}
+
 export async function runAiCouncilRoundtable(
   trigger: 'scheduled_10m' | 'manual_ceo' | 'startup'
 ): Promise<{
@@ -2801,17 +3057,17 @@ export async function runAiCouncilRoundtable(
       text: m.content,
     }));
 
+    const memoryBlock = buildExecutiveMemoryPromptBlock(12);
     const userPrompt = [
       `TRIGGER: ${trigger} (10-minute autonomous 24/7 Executive Council Roundtable — CEO may be offline; continue full executive operations).`,
       'Conduct a tight, deeply intelligent 7-turn roundtable (one turn per PhD expert, concluding with coo_orchestrator synthesizing decisions for the CEO).',
-      'STRICT REAL-DATA-ONLY RULE: ZERO demo reports, ZERO simulated figures, ZERO fictional attacks or sample transactions. Cite ONLY exact real numbers, real statuses, and real errors present in the LIVE SAFEWALLET TELEMETRY SNAPSHOT below.',
+      'STRICT REAL-DATA-ONLY RULE: ZERO demo reports, ZERO simulated figures, ZERO fictional attacks or sample transactions. Cite ONLY exact real numbers, real statuses, and real errors present in the LIVE ARATRADERS TELEMETRY SNAPSHOT below.',
       'Each specialist must inspect the REAL telemetry below, ask or answer a specific colleague by roleId, verify Treasury/Security/Developer/DevOps/Compliance/Partner health, and emit safe executable actions only if real drift, duplicate card, queued payout, or error exists.',
+      memoryBlock ? `\n${memoryBlock}` : '',
       '',
-      'LIVE SAFEWALLET TELEMETRY SNAPSHOT:',
-      JSON.stringify(snapshot, null, 2),
+      wrapUntrustedTelemetryBlock('LIVE ARATRADERS TELEMETRY SNAPSHOT', snapshot),
       '',
-      'RECENT GROUP CHAT CONTEXT:',
-      JSON.stringify(recentChat, null, 2),
+      wrapUntrustedTelemetryBlock('RECENT GROUP CHAT CONTEXT', recentChat),
     ].join('\n');
 
     const { parsed, modelUsed } = await generateCouncilContentWithRetry({
@@ -2819,7 +3075,10 @@ export async function runAiCouncilRoundtable(
       contents: userPrompt,
       primaryThinkingLevel: ThinkingLevel.HIGH,
     });
-    const actionRes = executeCouncilActions(store, parsed.actions || [], { allowWorkspaceCode: true });
+    const actionRes = executeCouncilActions(store, parsed.actions || [], {
+      allowWorkspaceCode: trigger === 'manual_ceo',
+      isDirectCeoCommand: trigger === 'manual_ceo',
+    });
     const executed = actionRes.executedSummaries;
 
     const turns = Array.isArray(parsed.dialogue) ? parsed.dialogue.slice(0, 7) : [];
@@ -3023,8 +3282,7 @@ export async function runHourlyServerAuditAndAutoUpdate(
       'STRICT REAL-DATA-ONLY RULE: ZERO demo reports, ZERO simulated transactions, ZERO invented metrics. Cite ONLY real verified telemetry and real maintenance outputs below.',
       'Inspect all unresolved errors, Treasury Card revenue, security posture, serverRuntime health, and partner settlement reliability. Emit any further safe remediation actions (including resolve_diagnosed_errors for any issues resolved by the hourly self-healing run).',
       '',
-      'LIVE TELEMETRY AFTER HOURLY MAINTENANCE:',
-      JSON.stringify(snapshot, null, 2),
+      wrapUntrustedTelemetryBlock('LIVE TELEMETRY AFTER HOURLY MAINTENANCE', snapshot),
     ].join('\n');
 
     const { parsed, modelUsed } = await generateCouncilContentWithRetry({
@@ -3032,7 +3290,10 @@ export async function runHourlyServerAuditAndAutoUpdate(
       contents: prompt,
       primaryThinkingLevel: ThinkingLevel.HIGH,
     });
-    const actionRes = executeCouncilActions(store, parsed.actions || [], { allowWorkspaceCode: true });
+    const actionRes = executeCouncilActions(store, parsed.actions || [], {
+      allowWorkspaceCode: trigger === 'manual_ceo',
+      isDirectCeoCommand: trigger === 'manual_ceo',
+    });
     const aiActions = actionRes.executedSummaries;
     const combinedActions = [...deterministicActions, ...aiActions];
 
@@ -3251,14 +3512,14 @@ async function tryExecuteDirectLocalCeoCommand(params: {
     });
   }
 
-  // 4. Live build & restart cPanel Passenger app
+  // 4. Live build & restart cPanel Passenger app (non-blocking async build with smoke check)
   if (
     /^(build\s+and\s+restart|deploy\s+live|restart\s+(server|app|cpanel)|washa\s+upya\s+seva)[.!?]*$/i.test(
       trimmed
     )
   ) {
     const startedAt = Date.now();
-    const buildRes = buildAndRestartLiveServer({
+    const buildRes = await buildAndRestartLiveServerAsync({
       reason: `Direct CEO local server command: ${trimmed}`,
     });
     const elapsedMs = Date.now() - startedAt;
@@ -3276,16 +3537,16 @@ async function tryExecuteDirectLocalCeoCommand(params: {
         : `Live build/restart failed: ${buildRes.details}`,
       decisions: [
         buildRes.ok
-          ? 'Completed live TypeScript/Vite build + Passenger hot-reload.'
+          ? 'Completed live TypeScript/Vite build + smoke verification + Passenger hot-reload.'
           : 'Aborted live restart after build error.',
       ],
       actionsExecuted: [summary],
     });
   }
 
-  // 5. Check cPanel & Multi-AI providers status
+  // 5. Check cPanel, Multi-AI providers & token/cost telemetry
   if (
-    /^(check\s+cpanel|cpanel\s+status|hali\s+ya\s+cpanel|ai\s+providers|ai\s+keys|hali\s+ya\s+ai)[.!?]*$/i.test(
+    /^(check\s+cpanel|cpanel\s+status|hali\s+ya\s+cpanel|ai\s+providers|ai\s+keys|hali\s+ya\s+ai|token\s+usage|matumizi\s+ya\s+ai)[.!?]*$/i.test(
       trimmed
     )
   ) {
@@ -3293,6 +3554,7 @@ async function tryExecuteDirectLocalCeoCommand(params: {
       fetchCpanelServerHealth(),
       Promise.resolve(getConfiguredAiProvidersStatus()),
     ]);
+    const telemetry = getProviderTelemetrySnapshot();
     const activeProviders = aiStatus.configuredProviders;
     const providerListText =
       activeProviders.length > 0
@@ -3306,8 +3568,8 @@ async function tryExecuteDirectLocalCeoCommand(params: {
     return buildLocalReply({
       roleId: 'devops_updater',
       content: isSwahili
-        ? `Hali ya Seva ya Aratraders & Multi-AI:\n• ${cpanelLine}\n• Workspace Editable: ${isWorkspaceCodeEditable() ? 'NDIYO (Live Code Authority)' : 'Read-Only'}\n• AI Brains Zilizowashwa (${activeProviders.length}): ${providerListText}\n• Primary Preference: ${aiStatus.primaryPreference}`
-        : `Aratraders Server & Multi-AI Status:\n• ${cpanelLine}\n• Workspace Editable: ${isWorkspaceCodeEditable() ? 'YES (Live Code Authority)' : 'Read-Only'}\n• Active AI Providers (${activeProviders.length}): ${providerListText}\n• Primary Preference: ${aiStatus.primaryPreference}`,
+        ? `Hali ya Seva ya Aratraders & Multi-AI:\n• ${cpanelLine}\n• Workspace Editable: ${isWorkspaceCodeEditable() ? 'NDIYO (Live Code Authority)' : 'Read-Only'}\n• AI Brains Zilizowashwa (${activeProviders.length}): ${providerListText}\n• Primary Preference: ${aiStatus.primaryPreference}\n• Matumizi ya AI: ${telemetry.totalCalls} maombi | ~${telemetry.totalEstimatedTokens.toLocaleString()} tokens | ~$${telemetry.totalEstimatedCostUsd.toFixed(4)} USD`
+        : `Aratraders Server & Multi-AI Status:\n• ${cpanelLine}\n• Workspace Editable: ${isWorkspaceCodeEditable() ? 'YES (Live Code Authority)' : 'Read-Only'}\n• Active AI Providers (${activeProviders.length}): ${providerListText}\n• Primary Preference: ${aiStatus.primaryPreference}\n• AI Telemetry: ${telemetry.totalCalls} calls | ~${telemetry.totalEstimatedTokens.toLocaleString()} tokens | ~$${telemetry.totalEstimatedCostUsd.toFixed(4)} USD`,
       decisions: [
         `Active AI providers: ${activeProviders.length} (${aiStatus.primaryPreference})`,
         cpanelLine,
@@ -3315,39 +3577,114 @@ async function tryExecuteDirectLocalCeoCommand(params: {
     });
   }
 
-  // 6. Fix errors / self-heal / zero-error sweep
+  // 5b. Direct Ahraxhy Bot status & emergency controls (#44, #45)
+  if (
+    /^(ahraxhy\s+status|hali\s+ya\s+ahraxhy|bot\s+status|hali\s+ya\s+bot)[.!?]*$/i.test(trimmed)
+  ) {
+    const hooks = getAhraxhyCouncilControlHooks();
+    if (!hooks) {
+      return buildLocalReply({
+        roleId: 'cfo_accountant',
+        content: isSwahili
+          ? 'Ahraxhy Bot bado haijasajili control hooks kwenye seva hii.'
+          : 'Ahraxhy Bot control hooks are not yet registered on this server.',
+      });
+    }
+    const s = hooks.getAhraxhySummary();
+    return buildLocalReply({
+      roleId: 'cfo_accountant',
+      content: isSwahili
+        ? `Hali ya Moja kwa Moja — Ahraxhy Quant Bot:\n• Kill-Switch: ${s.killSwitchActive ? `IMEWASHWA (${s.killSwitchReason || 'Active'})` : 'IKO SAWA (OFF)'}\n• Engines: Forex=${s.forexEngineEnabled ? 'ON' : 'OFF'} | On-Chain=${s.onchainEngineEnabled ? 'ON' : 'OFF'} | Live=${s.liveTradingEnabled ? 'ON' : 'OFF'}\n• Equity: Forex=$${s.forexEquityUsd.toFixed(2)} | On-Chain=$${s.onchainPortfolioUsd.toFixed(2)} | Realized PnL=$${s.realizedPnlUsd.toFixed(2)}\n• Nafasi Wazi: ${s.openPositionsCount}${s.openSymbols.length ? ` (${s.openSymbols.join(', ')})` : ''} | Terminals: ${s.connectedTerminalsCount} | WebSocket: ${s.wsConnected ? 'Connected' : 'Standby'}`
+        : `Live Ahraxhy Quant Bot Telemetry:\n• Kill-Switch: ${s.killSwitchActive ? `ACTIVE (${s.killSwitchReason || 'Tripped'})` : 'CLEAR (OFF)'}\n• Engines: Forex=${s.forexEngineEnabled ? 'ON' : 'OFF'} | On-Chain=${s.onchainEngineEnabled ? 'ON' : 'OFF'} | Live=${s.liveTradingEnabled ? 'ON' : 'OFF'}\n• Equity: Forex=$${s.forexEquityUsd.toFixed(2)} | On-Chain=$${s.onchainPortfolioUsd.toFixed(2)} | Realized PnL=$${s.realizedPnlUsd.toFixed(2)}\n• Open Positions: ${s.openPositionsCount}${s.openSymbols.length ? ` (${s.openSymbols.join(', ')})` : ''} | Terminals: ${s.connectedTerminalsCount} | WebSocket: ${s.wsConnected ? 'Connected' : 'Standby'}`,
+      decisions: [`Ahraxhy Bot inspected (KillSwitch=${s.killSwitchActive}, OpenPositions=${s.openPositionsCount}).`],
+    });
+  }
+
+  if (
+    /^(pause\s+ahraxhy|stop\s+ahraxhy|simamisha\s+ahraxhy|zima\s+ahraxhy)[.!?]*$/i.test(trimmed)
+  ) {
+    const hooks = getAhraxhyCouncilControlHooks();
+    if (hooks) {
+      const res = hooks.setAhraxhyEnginesPaused(true, `CEO direct AI 7 command: ${trimmed}`);
+      return buildLocalReply({
+        roleId: 'ciso_security',
+        content: isSwahili
+          ? `Ahraxhy Quant Bot imesitishwa mara moja kwa amri yako CEO. (${res.detail})`
+          : `Ahraxhy Quant Bot engines paused immediately per CEO order. (${res.detail})`,
+        decisions: ['Paused Ahraxhy Forex & On-Chain engines via AI 7 direct control.'],
+        actionsExecuted: [`pause_ahraxhy_engines: ${res.detail}`],
+      });
+    }
+  }
+
+  if (
+    /^(pending\s+approvals|maombi\s+ya\s+ruhusa|approvals)[.!?]*$/i.test(trimmed)
+  ) {
+    const pending = listPendingCouncilActions(true);
+    return buildLocalReply({
+      roleId: 'coo_orchestrator',
+      content:
+        pending.length === 0
+          ? isSwahili
+            ? 'Hakuna ombi lolote la hatari kubwa linalosubiri ruhusa yako kwa sasa.'
+            : 'There are currently 0 high-risk actions waiting for CEO approval.'
+          : (isSwahili ? `Maombi ${pending.length} yanayosubiri ruhusa ya CEO:\n` : `${pending.length} pending high-risk action(s) awaiting CEO approval:\n`) +
+            pending
+              .slice(0, 8)
+              .map((a) => `• [${a.id}] ${a.actionType} (${a.initiatedBy}) — ${a.reason}`)
+              .join('\n'),
+      decisions: [`Pending CEO approvals: ${pending.length}`],
+    });
+  }
+
+  // 6. Fix errors / self-heal / zero-error sweep (honest verification — only clears errors if checks actually pass! #24, #25)
   if (
     /^(fix\s+errors|clear\s+errors|safisha\s+errors|self\s*heal|zero\s+error(\s+sweep)?)[.!?]*$/i.test(
       trimmed
     )
   ) {
-    const res = executeCouncilActions(
-      store,
-      [
-        {
-          actionType: 'run_council_self_heal',
-          initiatedBy: 'devops_updater',
-          reason: `Direct CEO local server command: ${trimmed}`,
-        },
-        {
-          actionType: 'resolve_diagnosed_errors',
-          initiatedBy: 'lead_developer',
-          reason: `Direct CEO error cleanup: ${trimmed}`,
-        },
-        {
-          actionType: 'trigger_zero_error_sweep',
-          initiatedBy: 'devops_updater',
-          reason: `Direct CEO zero-error verification: ${trimmed}`,
-        },
-      ],
-      { allowWorkspaceCode: false }
-    );
+    const diagBefore = runTypeScriptAndBuildDiagnostics(false);
+    const storeCheck = verifyAndHealJsonStores();
+    const shouldClearHistorical = diagBefore.ok && storeCheck.healthy;
+    const actionsToRun: ParsedCouncilOutput['actions'] = [
+      {
+        actionType: 'run_council_self_heal',
+        initiatedBy: 'devops_updater',
+        reason: `Direct CEO local server command: ${trimmed}`,
+      },
+      ...(shouldClearHistorical
+        ? [
+            {
+              actionType: 'resolve_diagnosed_errors',
+              initiatedBy: 'lead_developer',
+              reason: `Verified 0 TypeScript errors and healthy JSON stores (${trimmed})`,
+            },
+          ]
+        : []),
+      {
+        actionType: 'trigger_zero_error_sweep',
+        initiatedBy: 'devops_updater',
+        reason: `Direct CEO zero-error verification: ${trimmed}`,
+      },
+    ];
+    const res = executeCouncilActions(store, actionsToRun, {
+      allowWorkspaceCode: false,
+      isDirectCeoCommand: true,
+    });
     return buildLocalReply({
       roleId: 'lead_developer',
-      content: isSwahili
-        ? 'Self-heal na usafishaji wa makosa ya seva ya Aratraders umekamilika moja kwa moja (bila kusubiri API ya nje). Hali ya mfumo imerudi kwenye Zero-Error.'
-        : 'Aratraders self-heal and error cleanup executed directly on the server (zero external API wait). System verified clean.',
-      decisions: ['Executed direct local self-heal, error resolution, and zero-error sweep.'],
+      content: shouldClearHistorical
+        ? isSwahili
+          ? `Self-heal na ukaguzi halisi umekamilika: TypeScript OK, JSON stores healthy (${storeCheck.checkedFiles.length} files), na makosa ya zamani yamesafishwa.`
+          : `Self-heal and real verification passed: TypeScript OK, JSON stores healthy (${storeCheck.checkedFiles.length} files), and historical errors cleared.`
+        : isSwahili
+        ? `Ukaguzi halisi umegundua tatizo ambalo halijatatuliwa (${diagBefore.summary}). Hatujaficha error zozote — tuma maelekezo kwa Lead Developer ili azirekebishe kwenye code.`
+        : `Real diagnostics found active issues (${diagBefore.summary}). Unresolved errors were intentionally kept visible — ask Lead Developer to patch the code.`,
+      decisions: [
+        shouldClearHistorical
+          ? 'Verified clean TypeScript + healthy stores before resolving errors.'
+          : 'Kept active errors visible because real diagnostics reported failures.',
+      ],
       actionsExecuted: res.executedSummaries,
     });
   }
@@ -3469,8 +3806,27 @@ export async function handleCeoCouncilMessage(input: {
   codeEdited?: boolean;
   error?: string;
 }> {
+  // Serialize concurrent CEO requests so simultaneous sends never overwrite store.messages (#27)
+  return enqueueCeoCouncilSerial(() => handleCeoCouncilMessageInternal(input));
+}
+
+async function handleCeoCouncilMessageInternal(input: {
+  ceoEmail: string;
+  message: string;
+  targetRoleId?: AiExpertRoleId | 'all';
+  uploadedFiles?: UploadedCouncilFileInput[];
+}): Promise<{
+  ok: boolean;
+  ceoMessage: AiCouncilChatMessage;
+  replies: AiCouncilChatMessage[];
+  actionsExecuted: string[];
+  liveUiConfig?: LiveSystemUiConfigRecord;
+  liveUiChanged?: boolean;
+  codeEdited?: boolean;
+  error?: string;
+}> {
   const uploadedFiles = Array.isArray(input.uploadedFiles) ? input.uploadedFiles : [];
-  const rawMessage = String(input.message || '').trim().slice(0, 1500);
+  const rawMessage = String(input.message || '').trim().slice(0, 8000);
   const cleanMessage =
     rawMessage ||
     (uploadedFiles.length === 1
@@ -3551,12 +3907,14 @@ export async function handleCeoCouncilMessage(input: {
   try {
     let mediaParts: Part[] = [];
     let manifestSummary = '';
+    let externalVisionImages: ExternalVisionImage[] = [];
 
-    if (uploadedFiles.length > 0 && ai) {
+    if (uploadedFiles.length > 0) {
       const prepared = await prepareCouncilMediaParts(ai, uploadedFiles);
       mediaParts = prepared.parts;
       remoteGeminiFileNames = prepared.remoteGeminiFileNames;
       manifestSummary = prepared.manifestSummary;
+      externalVisionImages = prepared.externalVisionImages;
       if (prepared.attachments.length > 0) {
         ceoMessage.attachments = prepared.attachments;
       }
@@ -3617,19 +3975,19 @@ export async function handleCeoCouncilMessage(input: {
           ].join('\n')
         : '';
 
+    const memoryBlock = buildExecutiveMemoryPromptBlock(15);
     const prompt = [
       `CEO DIRECTIVE IN PRIVATE EXECUTIVE GROUP CHAT: "${cleanMessage}"`,
       focusInstruction,
       attachmentDirective,
       'STRICT REAL-DATA-ONLY RULE: ZERO demo reports, ZERO simulated figures, ZERO fictional scenarios. Answer strictly from real verified live telemetry below.',
-      'FULL AUTHORITY EXECUTION RULE: If the CEO orders a UI change, theme/color/branding change, banner, SEO update, feature flag toggle, fee update, partner/card/user action, or source-code change, ACTUALLY EMIT the matching action(s) in "actions" so they execute immediately!',
+      'FULL AUTHORITY EXECUTION RULE: If the CEO orders a UI change, theme/color/branding change, banner, SEO update, feature flag toggle, fee update, partner/card/user action, Ahraxhy Bot action, or source-code change, ACTUALLY EMIT the matching action(s) in "actions" so they execute immediately!',
       'Match the CEO’s language naturally (if CEO wrote in Swahili, reply in crisp professional Swahili with exact technical/financial terms; if English, reply in English).',
+      memoryBlock ? `\n${memoryBlock}` : '',
       '',
-      'LIVE SAFEWALLET TELEMETRY (INCLUDING LIVE UI CONFIG & WORKSPACE AUTHORITY):',
-      JSON.stringify(snapshot, null, 2),
+      wrapUntrustedTelemetryBlock('LIVE ARATRADERS TELEMETRY', snapshot),
       '',
-      'RECENT GROUP CHAT HISTORY:',
-      JSON.stringify(recentChat, null, 2),
+      wrapUntrustedTelemetryBlock('RECENT GROUP CHAT HISTORY', recentChat),
     ].join('\n');
 
     const contentsPayload: string | Part[] =
@@ -3639,6 +3997,7 @@ export async function handleCeoCouncilMessage(input: {
       ai,
       contents: contentsPayload,
       primaryThinkingLevel: uploadedFiles.length > 0 ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM,
+      externalVisionImages,
     });
     const allowDestructiveCeoCommand = isExplicitCeoDestructiveDirective(cleanMessage);
     let modelUsed = firstGen.modelUsed;
@@ -3646,6 +4005,7 @@ export async function handleCeoCouncilMessage(input: {
     let actionRes = executeCouncilActions(store, parsed.actions || [], {
       allowWorkspaceCode: true,
       allowDestructiveCeoCommand,
+      isDirectCeoCommand: true,
     });
     let executed = [...actionRes.executedSummaries];
     let blocked = [...actionRes.blockedSummaries];
@@ -3690,6 +4050,7 @@ export async function handleCeoCouncilMessage(input: {
       const nextRes = executeCouncilActions(store, nextParsed.actions || [], {
         allowWorkspaceCode: true,
         allowDestructiveCeoCommand,
+        isDirectCeoCommand: true,
       });
 
       parsed = nextParsed;
@@ -3703,11 +4064,9 @@ export async function handleCeoCouncilMessage(input: {
       allEditedBackupIds.push(...nextRes.editedBackupIds);
     }
 
-    // SELF-HOSTED CPANEL LIVE AUTO-BUILD & HOT-RESTART:
-    // If AI 7 edited source files in production on aratraders.space and didn't already deploy,
-    // automatically compile `dist/` and touch `tmp/restart.txt` (with auto-rollback on error) so changes go LIVE immediately!
+    // SELF-HOSTED CPANEL LIVE AUTO-BUILD & HOT-RESTART (non-blocking async build with smoke check):
     if (codeEdited && !liveDeployed && process.env.NODE_ENV === 'production') {
-      const autoDeploy = buildAndRestartLiveServer({
+      const autoDeploy = await buildAndRestartLiveServerAsync({
         reason: `Automatic live build after CEO directive: ${cleanMessage.slice(0, 120)}`,
         autoRollbackBackupIds: allEditedBackupIds,
       });
@@ -3716,6 +4075,17 @@ export async function handleCeoCouncilMessage(input: {
         executed.push(`deploy_live_build_restart (devops_updater): ${autoDeploy.details}`);
       } else {
         blocked.push(`deploy_live_build_restart (devops_updater): ${autoDeploy.details}`);
+      }
+    }
+
+    // Persist key CEO decisions into Long-Term Executive Memory so AI 7 remembers across weeks/months (#6)
+    if (Array.isArray(parsed.decisions) && parsed.decisions.length > 0) {
+      for (const dec of parsed.decisions.slice(0, 2)) {
+        recordExecutiveMemoryNote({
+          category: 'decision',
+          summary: String(dec || ''),
+          sourceRole: input.targetRoleId || 'coo_orchestrator',
+        });
       }
     }
 
@@ -3876,14 +4246,16 @@ export async function runAutonomousZeroErrorSweep(
     let endpointProbe = await probeLocalEndpointsHealth();
     const failingEndpoints = endpointProbe.results.filter((r) => !r.ok);
 
-    // Clear stale AI Council transient errors once locks & stores are verified healthy
+    // Only clear stale AI Council transient errors when TypeScript, stores, and endpoints are genuinely healthy (#25)
     const nowSweep = Date.now();
-    for (const errItem of store.errors) {
-      if (!errItem.resolved && errItem.category === 'ai_council') {
-        errItem.resolved = true;
-        errItem.resolvedBy = 'auto_healer';
-        errItem.resolutionNote = 'AI Council Watchdog self-healed & verified online';
-        errItem.resolvedAt = nowSweep;
+    if (diag.ok && storeIntegrity.healthy && endpointProbe.allHealthy) {
+      for (const errItem of store.errors) {
+        if (!errItem.resolved && errItem.category === 'ai_council') {
+          errItem.resolved = true;
+          errItem.resolvedBy = 'auto_healer';
+          errItem.resolutionNote = 'AI Council Watchdog verified TypeScript + stores + endpoints healthy';
+          errItem.resolvedAt = nowSweep;
+        }
       }
     }
 
@@ -4117,27 +4489,34 @@ export function startAiCouncilSchedulers(): void {
   }, 22_000);
   bootTimer.unref();
 
-  // 24/7 10-minute Autonomous Executive Council Roundtable (respects CEO pause command)
+  // 24/7 10-minute Autonomous Executive Council Roundtable (cross-process locked for Passenger workers #33)
   const roundtableTimer = setInterval(() => {
     if (isAutoReportsPaused()) return;
-    void runAiCouncilRoundtable('scheduled_10m');
+    void withCouncilProcessLock('roundtable_10m', STALE_LOCK_RECOVERY_MS, () =>
+      runAiCouncilRoundtable('scheduled_10m')
+    );
   }, ROUNDTABLE_INTERVAL_MS);
   roundtableTimer.unref();
 
-  // 24/7 1-hour Autonomous Server Audit, Self-Healing & Zero-Loss Auto-Update (respects CEO pause command)
+  // 24/7 1-hour Autonomous Server Audit, Self-Healing & Zero-Loss Auto-Update (cross-process locked #33)
   const hourlyTimer = setInterval(() => {
     if (isAutoReportsPaused()) return;
-    void runHourlyServerAuditAndAutoUpdate('scheduled_1h').finally(() => {
+    void withCouncilProcessLock('hourly_audit_1h', STALE_LOCK_RECOVERY_MS, async () => {
+      await runHourlyServerAuditAndAutoUpdate('scheduled_1h');
       if (!isAutoReportsPaused()) {
-        void runAutonomousZeroErrorSweep('scheduled_1h');
+        await runAutonomousZeroErrorSweep('scheduled_1h');
       }
     });
   }, HOURLY_AUDIT_INTERVAL_MS);
   hourlyTimer.unref();
 
-  // 24/7 Watchdog every 2 minutes: auto-recovers any stuck AI Council mutexes or corrupt JSON stores
+  // Sweep orphaned council temp uploads immediately on boot (#37)
+  sweepOrphanedCouncilTempUploads();
+
+  // 24/7 Watchdog every 2 minutes: auto-recovers stuck mutexes, corrupt JSON stores, and orphaned temp files
   const watchdogTimer = setInterval(() => {
     try {
+      sweepOrphanedCouncilTempUploads();
       const recovered = releaseStaleCouncilLocks();
       const integrity = verifyAndHealJsonStores();
       if (recovered.length > 0 || integrity.repairedFiles.length > 0) {

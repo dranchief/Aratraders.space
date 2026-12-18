@@ -1,9 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { triggerPassengerRestart } from './cpanelBridge.ts';
+import { readAtomicJsonSafe, writeAtomicJsonSafe } from './ahraxhyReliabilityCore.ts';
+import {
+  generateUnifiedCodeDiff,
+  sanitizeCustomCssOverridesSafe,
+} from './aiCouncilHardeningCore.ts';
+
+const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const WORKSPACE_ROOT = path.resolve(__dirname, '..');
@@ -394,16 +402,7 @@ export function sanitizeServerVisualEffects(
 }
 
 export function sanitizeCssForLiveUi(rawCss: unknown): string {
-  const text = String(rawCss || '').slice(0, 8192);
-  return text
-    .replace(/<\/?style[^>]*>/gi, '')
-    .replace(/<\/?script[^>]*>/gi, '')
-    .replace(/@import[^;]*;?/gi, '')
-    .replace(/expression\s*\([^)]*\)/gi, '')
-    .replace(/javascript\s*:/gi, '')
-    .replace(/behavior\s*:[^;]*;?/gi, '')
-    .replace(/url\s*\(\s*['"]?\s*(https?:|data:|javascript:)[^)]*\)/gi, '')
-    .trim();
+  return sanitizeCustomCssOverridesSafe(rawCss).css;
 }
 
 export function normalizeServerLiveUiConfig(
@@ -498,8 +497,11 @@ let inMemoryAuthorityStore: PersistedLiveAuthorityStore | null = null;
 function readAuthorityStore(): PersistedLiveAuthorityStore {
   if (inMemoryAuthorityStore) return inMemoryAuthorityStore;
   try {
-    if (fs.existsSync(LIVE_UI_CONFIG_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(LIVE_UI_CONFIG_FILE, 'utf8'));
+    const parsed = readAtomicJsonSafe<Partial<PersistedLiveAuthorityStore> | null>(
+      LIVE_UI_CONFIG_FILE,
+      null
+    );
+    if (parsed && typeof parsed === 'object') {
       const store: PersistedLiveAuthorityStore = {
         config: normalizeServerLiveUiConfig(parsed?.config),
         history: Array.isArray(parsed?.history)
@@ -529,10 +531,7 @@ function readAuthorityStore(): PersistedLiveAuthorityStore {
 function writeAuthorityStore(store: PersistedLiveAuthorityStore): void {
   inMemoryAuthorityStore = store;
   try {
-    ensureDir(DATA_DIR);
-    const tmp = `${LIVE_UI_CONFIG_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
-    fs.renameSync(tmp, LIVE_UI_CONFIG_FILE);
+    writeAtomicJsonSafe(LIVE_UI_CONFIG_FILE, store, { mode: 0o600, keepBackup: true });
   } catch {
     // Read-only container fallback: in-memory state remains active and client syncs to Firestore
   }
@@ -559,7 +558,11 @@ export function hydrateLiveUiConfigFromCloud(
 ): LiveSystemUiConfigRecord {
   const store = readAuthorityStore();
   const normalized = normalizeServerLiveUiConfig(cloudConfig, store.config);
-  if (normalized.version >= store.config.version) {
+  // Prevent stale browser tabs from overwriting newer server edits (#32)
+  const isStrictlyNewer =
+    normalized.version > store.config.version ||
+    (normalized.version === store.config.version && normalized.updatedAt > store.config.updatedAt);
+  if (isStrictlyNewer) {
     store.config = normalized;
     writeAuthorityStore(store);
   }
@@ -910,6 +913,58 @@ function runQuickTypeScriptCheck(): { ok: true } | { ok: false; output: string }
   }
 }
 
+const CORE_SELF_MODIFY_PROTECTED_FILES = new Set([
+  'server/aicouncilengine.ts',
+  'server/aicouncilhardeningcore.ts',
+  'server/aiauthorityengine.ts',
+  'server.ts',
+]);
+
+function applyWhitespaceTolerantPatch(
+  original: string,
+  findText: string,
+  replaceText: string
+): { matched: boolean; nextContent: string; ambiguous?: boolean } {
+  if (original.includes(findText)) {
+    const firstIdx = original.indexOf(findText);
+    const secondIdx = original.indexOf(findText, firstIdx + 1);
+    if (secondIdx >= 0) {
+      return { matched: false, nextContent: original, ambiguous: true };
+    }
+    return {
+      matched: true,
+      nextContent: original.slice(0, firstIdx) + replaceText + original.slice(firstIdx + findText.length),
+    };
+  }
+  // Fallback: line-trimmed match to survive minor indentation/CRLF differences (#40)
+  const origLines = original.split(/\r?\n/);
+  const targetLines = findText.split(/\r?\n/).map((l) => l.trim());
+  if (targetLines.length === 0 || targetLines.every((l) => !l)) {
+    return { matched: false, nextContent: original };
+  }
+  const matchStarts: number[] = [];
+  for (let i = 0; i <= origLines.length - targetLines.length; i += 1) {
+    let ok = true;
+    for (let j = 0; j < targetLines.length; j += 1) {
+      if (origLines[i + j].trim() !== targetLines[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) matchStarts.push(i);
+  }
+  if (matchStarts.length === 1) {
+    const idx = matchStarts[0];
+    const nextLines = [
+      ...origLines.slice(0, idx),
+      ...replaceText.split(/\r?\n/),
+      ...origLines.slice(idx + targetLines.length),
+    ];
+    return { matched: true, nextContent: nextLines.join('\n') };
+  }
+  return { matched: false, nextContent: original, ambiguous: matchStarts.length > 1 };
+}
+
 export function editWorkspaceSourceFile(params: {
   relativePath: string;
   findText?: string;
@@ -917,10 +972,12 @@ export function editWorkspaceSourceFile(params: {
   fullFileContent?: string;
   editedBy: string;
   reason: string;
+  allowCoreSelfModify?: boolean;
 }): {
   ok: boolean;
   backupId?: string;
   relativePath?: string;
+  diffPreview?: string;
   details: string;
 } {
   if (!isWorkspaceCodeEditable()) {
@@ -936,6 +993,19 @@ export function editWorkspaceSourceFile(params: {
     return { ok: false, details: check.error };
   }
 
+  // Self-modification safety lock (#23): prevent AI 7 from accidentally bricking its own core/boot files
+  if (
+    CORE_SELF_MODIFY_PROTECTED_FILES.has(check.relativePath.toLowerCase()) &&
+    !params.allowCoreSelfModify &&
+    String(process.env.ALLOW_AI_CORE_SELF_MODIFY || '').toLowerCase() !== 'true'
+  ) {
+    return {
+      ok: false,
+      relativePath: check.relativePath,
+      details: `SELF-MODIFICATION GUARD: "${check.relativePath}" is a core runtime boot/AI-engine file and cannot be edited autonomously without explicit CEO Approval Queue confirmation.`,
+    };
+  }
+
   const exists = fs.existsSync(check.absolutePath);
   const originalContent = exists ? fs.readFileSync(check.absolutePath, 'utf8') : '';
   let nextContent = '';
@@ -944,13 +1014,20 @@ export function editWorkspaceSourceFile(params: {
     if (!exists) {
       return { ok: false, details: `Cannot patch "${check.relativePath}" because file does not exist.` };
     }
-    if (!originalContent.includes(params.findText)) {
+    const patchRes = applyWhitespaceTolerantPatch(
+      originalContent,
+      params.findText,
+      String(params.replaceText ?? '')
+    );
+    if (!patchRes.matched) {
       return {
         ok: false,
-        details: `Exact target snippet not found in "${check.relativePath}". Inspect the file first with inspect_workspace_files.`,
+        details: patchRes.ambiguous
+          ? `Ambiguous target snippet matched multiple locations in "${check.relativePath}". Provide more surrounding context lines.`
+          : `Exact target snippet not found in "${check.relativePath}". Inspect the file first with inspect_workspace_files.`,
       };
     }
-    nextContent = originalContent.replace(params.findText, String(params.replaceText ?? ''));
+    nextContent = patchRes.nextContent;
   } else if (typeof params.fullFileContent === 'string' && params.fullFileContent.trim().length > 0) {
     if (params.fullFileContent.length > 180000) {
       return { ok: false, details: 'Full file content exceeds 180KB safety cap.' };
@@ -967,27 +1044,21 @@ export function editWorkspaceSourceFile(params: {
     return { ok: false, details: `No change detected in "${check.relativePath}".` };
   }
 
+  const diffPreview = generateUnifiedCodeDiff(check.relativePath, originalContent, nextContent);
+
   // Save atomic pre-edit backup so CEO or DevOps can roll back at any time
   ensureDir(CODE_BACKUPS_DIR);
   const backupId = `bk_${Date.now()}_${randomBytes(3).toString('hex')}`;
   const backupFile = path.join(CODE_BACKUPS_DIR, `${backupId}.json`);
-  fs.writeFileSync(
-    backupFile,
-    JSON.stringify(
-      {
-        backupId,
-        relativePath: check.relativePath,
-        existedBefore: exists,
-        originalContent,
-        editedBy: params.editedBy,
-        reason: params.reason,
-        createdAt: Date.now(),
-      },
-      null,
-      2
-    ),
-    'utf8'
-  );
+  writeAtomicJsonSafe(backupFile, {
+    backupId,
+    relativePath: check.relativePath,
+    existedBefore: exists,
+    originalContent,
+    editedBy: params.editedBy,
+    reason: params.reason,
+    createdAt: Date.now(),
+  });
 
   // Apply write
   ensureDir(path.dirname(check.absolutePath));
@@ -1000,7 +1071,6 @@ export function editWorkspaceSourceFile(params: {
     const checkResult = runQuickTypeScriptCheck();
     if (!checkResult.ok) {
       typeCheckPassed = false;
-      // Auto-revert to keep app 100% healthy
       if (exists) {
         fs.writeFileSync(check.absolutePath, originalContent, 'utf8');
       } else {
@@ -1014,6 +1084,7 @@ export function editWorkspaceSourceFile(params: {
         ok: false,
         backupId,
         relativePath: check.relativePath,
+        diffPreview,
         details: `Edit to "${check.relativePath}" was AUTO-REVERTED because TypeScript check failed: ${checkResult.output.slice(0, 420)}`,
       };
     }
@@ -1037,6 +1108,7 @@ export function editWorkspaceSourceFile(params: {
     ok: true,
     backupId,
     relativePath: check.relativePath,
+    diffPreview,
     details: `Updated "${check.relativePath}" cleanly (TypeScript verified, backup=${backupId}). Ready for live build & auto-restart.`,
   };
 }
@@ -1051,11 +1123,121 @@ export interface LiveBuildAndRestartResult {
 }
 
 /**
- * Runs TypeScript + Vite production build on the live server (e.g. cPanel) and
- * triggers a zero-downtime Phusion Passenger reload via `tmp/restart.txt`.
- * If compilation or bundling fails, automatically rolls back every provided backupId
- * so aratraders.space never goes offline.
+ * Non-blocking async TypeScript + automated smoke test + Vite build + Passenger restart (#28, #29, #41).
+ * Uses bounded heap (`--max-old-space-size=512`) so shared cPanel RAM never OOM-kills live users.
  */
+export async function buildAndRestartLiveServerAsync(params?: {
+  reason?: string;
+  autoRollbackBackupIds?: string[];
+  skipRestart?: boolean;
+}): Promise<LiveBuildAndRestartResult> {
+  const rolledBackIds: string[] = [];
+  if (!isWorkspaceCodeEditable()) {
+    return {
+      ok: false,
+      typeCheckOk: false,
+      buildOk: false,
+      restarted: false,
+      rolledBackIds,
+      details: 'Live build & restart unavailable: workspace is read-only or ALLOW_LIVE_SELF_EDIT=false.',
+    };
+  }
+
+  const safeEnv = {
+    ...process.env,
+    NODE_OPTIONS: process.env.NODE_OPTIONS || '--max-old-space-size=512',
+  };
+
+  const rollbackAll = () => {
+    for (const bid of [...(params?.autoRollbackBackupIds || [])].reverse()) {
+      const rb = rollbackWorkspaceSourceFile(bid);
+      if (rb.ok) rolledBackIds.push(bid);
+    }
+  };
+
+  // 1. Non-blocking TypeScript check
+  try {
+    const tscBin = path.join(WORKSPACE_ROOT, 'node_modules', '.bin', 'tsc');
+    const cmd = fs.existsSync(tscBin) ? tscBin : 'npx';
+    const args = fs.existsSync(tscBin) ? ['--noEmit'] : ['tsc', '--noEmit'];
+    await execFileAsync(cmd, args, { cwd: WORKSPACE_ROOT, timeout: 40_000, env: safeEnv });
+  } catch (err: unknown) {
+    rollbackAll();
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    const out = `${e.stdout || ''}\n${e.stderr || ''}\n${e.message || ''}`.trim().slice(0, 320);
+    return {
+      ok: false,
+      typeCheckOk: false,
+      buildOk: false,
+      restarted: false,
+      rolledBackIds,
+      details: `Live deploy aborted because TypeScript check failed${rolledBackIds.length > 0 ? ` (AUTO-ROLLED BACK ${rolledBackIds.length} file(s))` : ''}: ${out}`,
+    };
+  }
+
+  // 2. Automated Smoke Tests before deploy (#41)
+  const testFiles = ['tests/aiCouncil.test.ts', 'tests/ahraxhyBot.test.ts'].filter((tf) =>
+    fs.existsSync(path.join(WORKSPACE_ROOT, tf))
+  );
+  if (testFiles.length > 0) {
+    try {
+      const tsxBin = path.join(WORKSPACE_ROOT, 'node_modules', '.bin', 'tsx');
+      const cmd = fs.existsSync(tsxBin) ? tsxBin : 'npx';
+      const args = fs.existsSync(tsxBin) ? ['--test', ...testFiles] : ['tsx', '--test', ...testFiles];
+      await execFileAsync(cmd, args, { cwd: WORKSPACE_ROOT, timeout: 30_000, env: safeEnv });
+    } catch (err: unknown) {
+      rollbackAll();
+      const e = err as { stdout?: string; stderr?: string; message?: string };
+      const out = `${e.stdout || ''}\n${e.stderr || ''}\n${e.message || ''}`.trim().slice(0, 320);
+      return {
+        ok: false,
+        typeCheckOk: true,
+        buildOk: false,
+        restarted: false,
+        rolledBackIds,
+        details: `Live deploy aborted because automated tests failed${rolledBackIds.length > 0 ? ` (AUTO-ROLLED BACK ${rolledBackIds.length} file(s))` : ''}: ${out}`,
+      };
+    }
+  }
+
+  // 3. Non-blocking Vite production build
+  try {
+    const viteBin = path.join(WORKSPACE_ROOT, 'node_modules', '.bin', 'vite');
+    const cmd = fs.existsSync(viteBin) ? viteBin : 'npx';
+    const args = fs.existsSync(viteBin) ? ['build'] : ['vite', 'build'];
+    await execFileAsync(cmd, args, { cwd: WORKSPACE_ROOT, timeout: 90_000, env: safeEnv });
+  } catch (err: unknown) {
+    rollbackAll();
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    const out = `${e.stdout || ''}\n${e.stderr || ''}\n${e.message || ''}`.trim().slice(0, 420);
+    return {
+      ok: false,
+      typeCheckOk: true,
+      buildOk: false,
+      restarted: false,
+      rolledBackIds,
+      details: `Live Vite build failed${rolledBackIds.length > 0 ? ` (AUTO-ROLLED BACK ${rolledBackIds.length} file(s))` : ''}: ${out}`,
+    };
+  }
+
+  let restarted = false;
+  let restartNote = 'Skipped restart as requested.';
+  if (!params?.skipRestart) {
+    const restartRes = triggerPassengerRestart(params?.reason || 'Aratraders AI 7 autonomous live build');
+    restarted = restartRes.ok;
+    restartNote = restartRes.details;
+  }
+
+  return {
+    ok: true,
+    typeCheckOk: true,
+    buildOk: true,
+    restarted,
+    rolledBackIds,
+    details: `LIVE BUILD SUCCEEDED (tsc + ${testFiles.length} test suite(s) + vite build 0 errors). ${restartNote}`,
+  };
+}
+
 export function buildAndRestartLiveServer(params?: {
   reason?: string;
   autoRollbackBackupIds?: string[];
@@ -1100,6 +1282,7 @@ export function buildAndRestartLiveServer(params?: {
       timeout: 90_000,
       stdio: 'pipe',
       encoding: 'utf8',
+      env: { ...process.env, NODE_OPTIONS: process.env.NODE_OPTIONS || '--max-old-space-size=512' },
     });
     buildOk = true;
   } catch (err: unknown) {
@@ -1223,7 +1406,7 @@ export function searchWorkspaceCode(
   }
 
   const walk = (dirAbs: string, depth: number) => {
-    if (depth > 5 || filesToScan.length >= 220) return;
+    if (depth > 6 || filesToScan.length >= 450) return;
     let entries: fs.Dirent[] = [];
     try {
       entries = fs.readdirSync(dirAbs, { withFileTypes: true });
@@ -1255,7 +1438,7 @@ export function searchWorkspaceCode(
 
   const matches: WorkspaceSearchMatch[] = [];
   let truncated = false;
-  const MAX_MATCHES = 50;
+  const MAX_MATCHES = 100;
 
   for (const rel of filesToScan) {
     if (matches.length >= MAX_MATCHES) {
@@ -1266,7 +1449,8 @@ export function searchWorkspaceCode(
     if (!check.ok || !fs.existsSync(check.absolutePath)) continue;
     try {
       const stat = fs.statSync(check.absolutePath);
-      if (stat.size > 900_000) continue; // skip huge generated files
+      // Raise cap to 2.6MB so large monorepo files like server.ts are always searchable (#38)
+      if (stat.size > 2_600_000) continue;
       const raw = fs.readFileSync(check.absolutePath, 'utf8');
       const lines = raw.split('\n');
       for (let i = 0; i < lines.length; i += 1) {
@@ -1389,6 +1573,7 @@ const HEALTH_PROBE_PATHS = [
   '/api/system/version',
   '/api/system/live-ui-config',
   '/api/legal/policy',
+  '/api/quant/hardening-audit',
   '/robots.txt',
   '/sitemap.xml',
   '/.well-known/safewallet-compliance.json',
@@ -1396,20 +1581,30 @@ const HEALTH_PROBE_PATHS = [
 
 export async function probeLocalEndpointsHealth(portInput?: number): Promise<{
   allHealthy: boolean;
+  passengerSocketMode?: boolean;
   results: EndpointProbeResult[];
 }> {
+  const isPassengerUnixSocket = Boolean(
+    process.env.PASSENGER_APP_ENV ||
+      process.env.IN_PASSENGER ||
+      (process.env.PORT && String(process.env.PORT).startsWith('/'))
+  );
   const port = Number(portInput || process.env.PORT || 3000) || 3000;
+  const baseUrl =
+    isPassengerUnixSocket && /^https:\/\//i.test(String(process.env.APP_URL || ''))
+      ? String(process.env.APP_URL).replace(/\/+$/, '')
+      : `http://127.0.0.1:${port}`;
   const results: EndpointProbeResult[] = [];
 
   for (const endpointPath of HEALTH_PROBE_PATHS) {
     const started = Date.now();
     try {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 4500);
-      const res = await fetch(`http://127.0.0.1:${port}${endpointPath}`, {
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const res = await fetch(`${baseUrl}${endpointPath}`, {
         method: 'GET',
         signal: controller.signal,
-        headers: { 'User-Agent': 'SafeWallet-AI-Council-HealthProbe/1.0' },
+        headers: { 'User-Agent': 'Aratraders-AI-Council-HealthProbe/2.0' },
       });
       clearTimeout(timer);
       results.push({
@@ -1431,6 +1626,7 @@ export async function probeLocalEndpointsHealth(portInput?: number): Promise<{
 
   return {
     allHealthy: results.every((r) => r.ok),
+    passengerSocketMode: isPassengerUnixSocket,
     results,
   };
 }

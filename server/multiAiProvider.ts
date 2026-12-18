@@ -2,10 +2,22 @@
  * Aratraders Multi-AI Provider & Automatic Failover Engine
  *
  * Allows AI 7 Executive Council to run independently of any single AI vendor.
- * Supports: Groq, OpenRouter, xAI (Grok), DeepSeek, OpenAI, and Google Gemini via server-side
- * process.env keys only. Automatically fails over in <1s whenever a provider hits
- * high-demand spikes (503), rate limits (429), or quota caps.
+ * Supports: Groq, Cloudflare Workers AI, OpenRouter, xAI (Grok), DeepSeek, OpenAI, and Google Gemini
+ * via server-side process.env keys only.
+ * Features:
+ *  - Per-provider circuit breaker & cooldown on 429/503/401/402 (#12)
+ *  - Token & USD cost telemetry per provider (#13)
+ *  - Smart prompt budgeting preserving CEO directive + chat history (#9, #11)
+ *  - OpenAI-compatible Vision image fallback when Gemini is unavailable (#4, #5)
+ *  - Loose JSON recovery for external LLMs (#14)
  */
+
+import {
+  getProviderTelemetrySnapshot,
+  isProviderCoolingDown,
+  recordProviderFailure,
+  recordProviderSuccess,
+} from './aiCouncilHardeningCore.ts';
 
 export type ExternalAiProviderId = 'groq' | 'cloudflare' | 'openrouter' | 'xai' | 'deepseek' | 'openai';
 export type AnyAiProviderId = 'gemini' | ExternalAiProviderId;
@@ -20,6 +32,13 @@ export interface AiProvidersStatus {
   deepseek: boolean;
   openai: boolean;
   configuredProviders: AnyAiProviderId[];
+  telemetry: ReturnType<typeof getProviderTelemetrySnapshot>;
+}
+
+export interface ExternalVisionImage {
+  mimeType: string;
+  base64: string;
+  name?: string;
 }
 
 interface ProviderEndpointConfig {
@@ -27,6 +46,7 @@ interface ProviderEndpointConfig {
   envKey: string;
   endpointUrl: string;
   models: string[];
+  visionModels?: string[];
   extraHeaders?: Record<string, string>;
 }
 
@@ -39,6 +59,7 @@ const PROVIDER_CONFIGS: Record<ExternalAiProviderId, ProviderEndpointConfig> = {
       String(process.env.GROQ_MODEL || '').trim() || 'llama-3.3-70b-versatile',
       'llama-3.1-8b-instant',
     ],
+    visionModels: ['meta-llama/llama-4-scout-17b-16e-instruct'],
   },
   cloudflare: {
     id: 'cloudflare',
@@ -49,6 +70,7 @@ const PROVIDER_CONFIGS: Record<ExternalAiProviderId, ProviderEndpointConfig> = {
       '@cf/meta/llama-3.1-8b-instruct-fast',
       '@cf/meta/llama-3.1-8b-instruct',
     ],
+    visionModels: ['@cf/meta/llama-3.2-11b-vision-instruct'],
   },
   openrouter: {
     id: 'openrouter',
@@ -62,6 +84,7 @@ const PROVIDER_CONFIGS: Record<ExternalAiProviderId, ProviderEndpointConfig> = {
       'qwen/qwen3-235b-a22b:free',
       'google/gemma-3-27b-it:free',
     ],
+    visionModels: ['google/gemma-3-27b-it:free', 'openrouter/free'],
     extraHeaders: {
       'HTTP-Referer': 'https://aratraders.space',
       'X-Title': 'Aratraders AI Executive Council',
@@ -75,6 +98,7 @@ const PROVIDER_CONFIGS: Record<ExternalAiProviderId, ProviderEndpointConfig> = {
       String(process.env.XAI_MODEL || '').trim() || 'grok-3-mini',
       'grok-2-latest',
     ],
+    visionModels: ['grok-2-vision-1212'],
   },
   deepseek: {
     id: 'deepseek',
@@ -87,6 +111,7 @@ const PROVIDER_CONFIGS: Record<ExternalAiProviderId, ProviderEndpointConfig> = {
     envKey: 'OPENAI_API_KEY',
     endpointUrl: 'https://api.openai.com/v1/chat/completions',
     models: [String(process.env.OPENAI_MODEL || '').trim() || 'gpt-4o-mini', 'gpt-4.1-mini'],
+    visionModels: ['gpt-4o-mini'],
   },
 };
 
@@ -157,6 +182,7 @@ export function getConfiguredAiProvidersStatus(): AiProvidersStatus {
     deepseek,
     openai,
     configuredProviders,
+    telemetry: getProviderTelemetrySnapshot(),
   };
 }
 
@@ -169,7 +195,7 @@ export function hasAnyConfiguredAiProvider(): boolean {
   return getConfiguredAiProvidersStatus().configuredProviders.length > 0;
 }
 
-function getOrderedExternalProviders(): ExternalAiProviderId[] {
+function getOrderedExternalProviders(requireVision = false): ExternalAiProviderId[] {
   const baseOrder: ExternalAiProviderId[] = ['groq', 'cloudflare', 'openrouter', 'xai', 'deepseek', 'openai'];
   const pref = getPrimaryAiProviderPreference();
   const ordered =
@@ -177,7 +203,48 @@ function getOrderedExternalProviders(): ExternalAiProviderId[] {
       ? [pref, ...baseOrder.filter((p) => p !== pref)]
       : baseOrder;
 
-  return ordered.filter((id) => isExternalProviderConfigured(id));
+  const configured = ordered.filter((id) => {
+    if (!isExternalProviderConfigured(id)) return false;
+    if (requireVision && !(PROVIDER_CONFIGS[id].visionModels?.length)) return false;
+    return true;
+  });
+
+  // Circuit-breaker sorting: healthy providers first; cooling-down providers last as emergency fallback
+  const ready = configured.filter((id) => !isProviderCoolingDown(id).coolingDown);
+  const cooling = configured.filter((id) => isProviderCoolingDown(id).coolingDown);
+  return ready.length > 0 ? [...ready, ...cooling] : configured;
+}
+
+/**
+ * Smart prompt budgeter (#9, #11): keeps CEO directive (head) AND recent chat history (tail),
+ * compressing only the verbose middle telemetry JSON if prompt exceeds maxChars.
+ */
+export function compactPromptForExternalProvider(userPrompt: string, maxChars = 24_000): string {
+  const raw = String(userPrompt || '');
+  if (raw.length <= maxChars) return raw;
+  const headSize = Math.floor(maxChars * 0.42);
+  const tailSize = Math.floor(maxChars * 0.48);
+  const omitted = raw.length - headSize - tailSize;
+  return `${raw.slice(0, headSize)}\n\n... [COMPACTED ${omitted} CHARS OF MIDDLE TELEMETRY TO PRESERVE CEO DIRECTIVE & CHAT HISTORY] ...\n\n${raw.slice(-tailSize)}`;
+}
+
+/**
+ * Attempts to clean common minor JSON formatting mistakes emitted by external open-weight LLMs (#14).
+ */
+export function repairLooseJsonString(raw: string): string {
+  let s = String(raw || '').trim();
+  const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence && fence[1]) s = fence[1].trim();
+  const first = s.indexOf('{');
+  const last = s.lastIndexOf('}');
+  if (first >= 0 && last > first) {
+    s = s.slice(first, last + 1);
+  }
+  // Normalize curly/smart quotes emitted by some open-weight LLMs
+  s = s.replace(/[\u201C\u201D]/g, '"').replace(/[\u2018\u2019]/g, "'");
+  // Remove trailing commas before } or ]
+  s = s.replace(/,\s*([}\]])/g, '$1');
+  return s;
 }
 
 const JSON_CONTRACT_REMINDER = [
@@ -207,8 +274,14 @@ const JSON_CONTRACT_REMINDER = [
 export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
   systemInstruction: string;
   userPrompt: string;
+  images?: ExternalVisionImage[];
 }): Promise<{ text: string; provider: ExternalAiProviderId; modelUsed: string }> {
-  const providers = getOrderedExternalProviders();
+  const hasImages = Array.isArray(params.images) && params.images.length > 0;
+  let providers = getOrderedExternalProviders(hasImages);
+  if (providers.length === 0 && hasImages) {
+    // Fallback to text-only external providers if none have vision models configured
+    providers = getOrderedExternalProviders(false);
+  }
   if (providers.length === 0) {
     throw new Error(
       'No fallback AI provider configured (set GROQ_API_KEY, CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID, OPENROUTER_API_KEY, XAI_API_KEY, DEEPSEEK_API_KEY, or OPENAI_API_KEY in .env).'
@@ -217,8 +290,7 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
 
   let lastError: unknown = new Error('All fallback AI providers failed.');
   const fullSystem = `${params.systemInstruction}\n${JSON_CONTRACT_REMINDER}`;
-  // Keep prompt compact so free upstream providers respond quickly within cPanel gateway timeouts
-  const boundedPrompt = params.userPrompt.slice(0, 20_000);
+  const boundedPrompt = compactPromptForExternalProvider(params.userPrompt, 24_000);
 
   for (const providerId of providers) {
     const cfg = PROVIDER_CONFIGS[providerId];
@@ -232,31 +304,56 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
       endpointUrl = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/v1/chat/completions`;
     }
 
-    // Deduplicate models list per provider
     const runtimeOverrideModel =
-      providerId === 'cloudflare' ? String(process.env.CLOUDFLARE_MODEL || '').trim() : '';
-    const uniqueModels = Array.from(new Set([runtimeOverrideModel, ...cfg.models].filter(Boolean)));
+      providerId === 'cloudflare'
+        ? String(process.env.CLOUDFLARE_MODEL || '').trim()
+        : providerId === 'groq'
+        ? String(process.env.GROQ_MODEL || '').trim()
+        : providerId === 'openrouter'
+        ? String(process.env.OPENROUTER_MODEL || '').trim()
+        : '';
+
+    const canSendVision = hasImages && Boolean(cfg.visionModels?.length);
+    const candidateModels = canSendVision
+      ? [...(cfg.visionModels || []), runtimeOverrideModel, ...cfg.models]
+      : [runtimeOverrideModel, ...cfg.models];
+    const uniqueModels = Array.from(new Set(candidateModels.filter(Boolean)));
+
     for (const model of uniqueModels) {
-      // OpenRouter free upstream providers frequently reject response_format: json_object with HTTP 400.
-      // Omit response_format for OpenRouter free routes and rely on JSON_CONTRACT_REMINDER + JSON extractor.
       const isOpenRouterFree =
         providerId === 'openrouter' && (model === 'openrouter/free' || model.endsWith(':free'));
+      const useVisionPayload = canSendVision && Boolean(cfg.visionModels?.includes(model));
 
       const sendRequest = async (includeJsonFormat: boolean): Promise<string> => {
+        const startedAt = Date.now();
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 20_000);
+        // 35s timeout allows large 70B models to complete structured JSON safely (#11)
+        const timer = setTimeout(() => controller.abort(), 35_000);
         try {
+          const userMessageContent: unknown = useVisionPayload
+            ? [
+                { type: 'text', text: boundedPrompt },
+                ...(params.images || []).slice(0, 3).map((img) => ({
+                  type: 'image_url',
+                  image_url: {
+                    url: `data:${img.mimeType || 'image/png'};base64,${img.base64}`,
+                  },
+                })),
+              ]
+            : boundedPrompt;
+
           const payload: Record<string, unknown> = {
             model,
             temperature: 0.25,
             messages: [
               { role: 'system', content: fullSystem },
-              { role: 'user', content: boundedPrompt },
+              { role: 'user', content: userMessageContent },
             ],
           };
-          if (includeJsonFormat) {
+          if (includeJsonFormat && !useVisionPayload) {
             payload.response_format = { type: 'json_object' };
           }
+
           const res = await fetch(endpointUrl, {
             method: 'POST',
             signal: controller.signal,
@@ -272,10 +369,20 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
           if (!res.ok) {
             const errBody = (await res.text().catch(() => '')).slice(0, 220);
             if (providerId === 'openrouter' && /data policy|free model publication|guardrail/i.test(errBody)) {
+              recordProviderFailure({
+                provider: providerId,
+                errorMessage: 'OpenRouter Free Policy disabled',
+                statusCode: res.status,
+              });
               throw new Error(
                 'OpenRouter Free Policy: Washa "Free model publication" kwenye https://openrouter.ai/settings/privacy ili modeli za bure zifanye kazi.'
               );
             }
+            recordProviderFailure({
+              provider: providerId,
+              errorMessage: `${model} HTTP ${res.status}: ${errBody}`,
+              statusCode: res.status,
+            });
             throw new Error(`${providerId}/${model} HTTP ${res.status}: ${errBody}`);
           }
 
@@ -284,8 +391,16 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
           };
           const content = String(data?.choices?.[0]?.message?.content || '').trim();
           if (!content) {
+            recordProviderFailure({ provider: providerId, errorMessage: `${model} returned empty content` });
             throw new Error(`${providerId}/${model} returned empty content.`);
           }
+
+          recordProviderSuccess({
+            provider: providerId,
+            inputChars: fullSystem.length + boundedPrompt.length,
+            outputChars: content.length,
+            latencyMs: Date.now() - startedAt,
+          });
           return content;
         } finally {
           clearTimeout(timer);
@@ -298,7 +413,7 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
           content = await sendRequest(!isOpenRouterFree);
         } catch (firstErr) {
           const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
-          if (!isOpenRouterFree && /HTTP 400/i.test(msg) && /response_format|json_object/i.test(msg)) {
+          if (!isOpenRouterFree && /HTTP 400/i.test(msg) && /response_format|json_object|schema/i.test(msg)) {
             content = await sendRequest(false);
           } else {
             throw firstErr;
@@ -312,7 +427,6 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
         };
       } catch (err) {
         lastError = err;
-        // Stop burning extra models on the same provider if account balance/key/policy blocks all models
         const errText = err instanceof Error ? err.message : String(err);
         if (/HTTP (401|402)\b|insufficient balance|OpenRouter Free Policy/i.test(errText)) {
           break;
