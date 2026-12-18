@@ -6754,7 +6754,15 @@ registerAhraxhyInstitutionalCore(app, {
   },
 });
 
-registerAhraxhyQuantAi(app);
+registerAhraxhyQuantAi(app, {
+  verifyFirebaseAdminIdToken,
+  verifyFirebaseUserIdToken,
+  verifyBotSessionToken: (req) => {
+    const s = verifyBotSessionToken(req);
+    if (!s) return null;
+    return { sub: s.sub, plan: s.plan, tier: s.tier };
+  },
+});
 
 // Cloud SQL PostgreSQL authenticated crash-recovery, position journal & verified marketplace routes
 app.get('/api/bot/sql/state', requireFirebaseBearerAuth, async (req: AuthRequest, res) => {

@@ -17,6 +17,13 @@ import {
   realtimeMarketStream,
   verifyExchangeApiKeyNoWithdrawals,
 } from './ahraxhyInstitutionalCore.ts';
+import {
+  getPersistedIdempotentOrder,
+  getWsLiveMarkPrice,
+  readAtomicJsonSafe,
+  recordPersistedIdempotentOrder,
+  writeAtomicJsonSafe,
+} from './ahraxhyReliabilityCore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -256,32 +263,23 @@ function emptyStore(): InstitutionalSuiteStore {
 }
 
 function readSuiteStore(): InstitutionalSuiteStore {
-  try {
-    if (!SUITE_STORE_FILE.startsWith(SUITE_DATA_DIR + path.sep)) return emptyStore();
-    if (!fs.existsSync(SUITE_STORE_FILE)) return emptyStore();
-    const raw = JSON.parse(fs.readFileSync(SUITE_STORE_FILE, 'utf8')) as Partial<InstitutionalSuiteStore>;
-    return {
-      connectorsBySub: raw.connectorsBySub && typeof raw.connectorsBySub === 'object' ? raw.connectorsBySub : {},
-      webhooksBySub: raw.webhooksBySub && typeof raw.webhooksBySub === 'object' ? raw.webhooksBySub : {},
-      sessionKeysBySub: raw.sessionKeysBySub && typeof raw.sessionKeysBySub === 'object' ? raw.sessionKeysBySub : {},
-      fleetBySub: raw.fleetBySub && typeof raw.fleetBySub === 'object' ? raw.fleetBySub : {},
-      communityStrategies: Array.isArray(raw.communityStrategies) ? raw.communityStrategies : [],
-      telegramTwoWayBySub:
-        raw.telegramTwoWayBySub && typeof raw.telegramTwoWayBySub === 'object' ? raw.telegramTwoWayBySub : {},
-    };
-  } catch {
-    return emptyStore();
-  }
+  if (!SUITE_STORE_FILE.startsWith(SUITE_DATA_DIR + path.sep)) return emptyStore();
+  const raw = readAtomicJsonSafe<Partial<InstitutionalSuiteStore> | null>(SUITE_STORE_FILE, null);
+  if (!raw || typeof raw !== 'object') return emptyStore();
+  return {
+    connectorsBySub: raw.connectorsBySub && typeof raw.connectorsBySub === 'object' ? raw.connectorsBySub : {},
+    webhooksBySub: raw.webhooksBySub && typeof raw.webhooksBySub === 'object' ? raw.webhooksBySub : {},
+    sessionKeysBySub: raw.sessionKeysBySub && typeof raw.sessionKeysBySub === 'object' ? raw.sessionKeysBySub : {},
+    fleetBySub: raw.fleetBySub && typeof raw.fleetBySub === 'object' ? raw.fleetBySub : {},
+    communityStrategies: Array.isArray(raw.communityStrategies) ? raw.communityStrategies : [],
+    telegramTwoWayBySub:
+      raw.telegramTwoWayBySub && typeof raw.telegramTwoWayBySub === 'object' ? raw.telegramTwoWayBySub : {},
+  };
 }
 
 function writeSuiteStore(store: InstitutionalSuiteStore): void {
-  try {
-    if (!SUITE_STORE_FILE.startsWith(SUITE_DATA_DIR + path.sep)) return;
-    fs.mkdirSync(SUITE_DATA_DIR, { recursive: true });
-    fs.writeFileSync(SUITE_STORE_FILE, JSON.stringify(store, null, 2), 'utf8');
-  } catch {
-    // non-fatal disk write error
-  }
+  if (!SUITE_STORE_FILE.startsWith(SUITE_DATA_DIR + path.sep)) return;
+  writeAtomicJsonSafe(SUITE_STORE_FILE, store, { mode: 0o600, keepBackup: true });
 }
 
 // =========================================================================
@@ -1251,7 +1249,7 @@ export function registerAhraxhyInstitutionalSuite(app: express.Express, hooks: S
     }
   };
 
-  const recentOrderIdempotency = new Map<string, { at: number; result: unknown }>();
+  // Disk-persisted order idempotency ledger via ahraxhyReliabilityCore.ts (#6, #17)
 
   interface BinanceSymbolFilterSpec {
     symbol: string;
@@ -1418,6 +1416,18 @@ export function registerAhraxhyInstitutionalSuite(app: express.Express, hooks: S
         const binSym = pairCode.endsWith('USDT') || pairCode.endsWith('USDC') ? pairCode : `${pairCode}USDT`;
         // Query live Binance exchangeInfo filters (tickSize, stepSize, minQty, minNotional) BEFORE submitting
         const filters = await fetchBinanceSymbolFilters(host, binSym);
+        if (filters.source === 'fallback_default' && !rec.testnet) {
+          const msg = `Binance exchangeInfo unreachable for ${binSym} — refusing LIVE order with guessed tickSize/stepSize filters (#14 safety guard).`;
+          return {
+            ok: false,
+            venue: rec.venue,
+            symbol: binSym,
+            side,
+            mode: 'live',
+            statusNote: msg,
+            error: msg,
+          };
+        }
         if (notionalUsd < filters.minNotional) {
           const msg = `MIN_NOTIONAL Guard: $${notionalUsd.toFixed(2)} is below ${binSym} minimum notional ($${filters.minNotional}).`;
           return {
@@ -1476,7 +1486,7 @@ export function registerAhraxhyInstitutionalSuite(app: express.Express, hooks: S
             error: j.msg || `Binance rejected order (HTTP ${r.status})`,
           };
         }
-        // Attach native Binance OCO SL & TP quantized strictly to tickSize & stepSize
+        // Attach modern Binance /api/v3/orderList/oco (with legacy fallback) quantized strictly to tickSize & stepSize (#14)
         let bracketAttached = false;
         const fillQty = quantizeToStep(Number(j.executedQty || 0), filters.stepSize, 'floor');
         if (fillQty >= filters.minQty && params.stopLossPrice && params.takeProfitPrice) {
@@ -1488,13 +1498,25 @@ export function registerAhraxhyInstitutionalSuite(app: express.Express, hooks: S
             filters.tickSize,
             'round'
           );
-          const ocoQs = `symbol=${encodeURIComponent(binSym)}&side=${exitSide}&quantity=${fillQty.toFixed(qtyDec)}&price=${qTp.toFixed(priceDec)}&stopPrice=${qSl.toFixed(priceDec)}&stopLimitPrice=${qSlLimit.toFixed(priceDec)}&stopLimitTimeInForce=GTC&timestamp=${Date.now()}&recvWindow=5000`;
-          const ocoSig = createHmac('sha256', apiSecret).update(ocoQs).digest('hex');
-          const ocoRes = await fetch(`${host}/api/v3/order/oco?${ocoQs}&signature=${ocoSig}`, {
+          const modernOcoQs =
+            exitSide === 'SELL'
+              ? `symbol=${encodeURIComponent(binSym)}&side=SELL&quantity=${fillQty.toFixed(qtyDec)}&aboveType=LIMIT_MAKER&abovePrice=${qTp.toFixed(priceDec)}&belowType=STOP_LOSS_LIMIT&belowStopPrice=${qSl.toFixed(priceDec)}&belowPrice=${qSlLimit.toFixed(priceDec)}&belowTimeInForce=GTC&timestamp=${Date.now()}&recvWindow=5000`
+              : `symbol=${encodeURIComponent(binSym)}&side=BUY&quantity=${fillQty.toFixed(qtyDec)}&aboveType=STOP_LOSS_LIMIT&aboveStopPrice=${qSl.toFixed(priceDec)}&abovePrice=${qSlLimit.toFixed(priceDec)}&aboveTimeInForce=GTC&belowType=LIMIT_MAKER&belowPrice=${qTp.toFixed(priceDec)}&timestamp=${Date.now()}&recvWindow=5000`;
+          const modernSig = createHmac('sha256', apiSecret).update(modernOcoQs).digest('hex');
+          let ocoRes = await fetch(`${host}/api/v3/orderList/oco?${modernOcoQs}&signature=${modernSig}`, {
             method: 'POST',
             headers: { 'X-MBX-APIKEY': apiKey, Accept: 'application/json' },
             signal: ac.signal,
           }).catch(() => null);
+          if (!ocoRes?.ok) {
+            const legacyOcoQs = `symbol=${encodeURIComponent(binSym)}&side=${exitSide}&quantity=${fillQty.toFixed(qtyDec)}&price=${qTp.toFixed(priceDec)}&stopPrice=${qSl.toFixed(priceDec)}&stopLimitPrice=${qSlLimit.toFixed(priceDec)}&stopLimitTimeInForce=GTC&timestamp=${Date.now()}&recvWindow=5000`;
+            const legacySig = createHmac('sha256', apiSecret).update(legacyOcoQs).digest('hex');
+            ocoRes = await fetch(`${host}/api/v3/order/oco?${legacyOcoQs}&signature=${legacySig}`, {
+              method: 'POST',
+              headers: { 'X-MBX-APIKEY': apiKey, Accept: 'application/json' },
+              signal: ac.signal,
+            }).catch(() => null);
+          }
           bracketAttached = Boolean(ocoRes?.ok);
         }
         return {
@@ -1665,9 +1687,9 @@ export function registerAhraxhyInstitutionalSuite(app: express.Express, hooks: S
     };
     const idemKey = String(req.headers['x-idempotency-key'] || b.idempotencyKey || '').trim();
     if (idemKey) {
-      const scopedKey = `${session.sub}:${idemKey}`;
-      const existing = recentOrderIdempotency.get(scopedKey);
-      if (existing && Date.now() - existing.at < 30 * 60_000) {
+      const scopedKey = `suite:${session.sub}:${idemKey}`;
+      const existing = getPersistedIdempotentOrder(scopedKey);
+      if (existing.hit && existing.result && typeof existing.result === 'object') {
         res.status(200).json({ ...(existing.result as Record<string, unknown>), deduplicated: true });
         return;
       }
@@ -1697,7 +1719,12 @@ export function registerAhraxhyInstitutionalSuite(app: express.Express, hooks: S
       postOnly: Boolean(b.postOnly),
     });
     if (idemKey) {
-      recentOrderIdempotency.set(`${session.sub}:${idemKey}`, { at: Date.now(), result: execResult });
+      recordPersistedIdempotentOrder({
+        rawKey: `suite:${session.sub}:${idemKey}`,
+        venue: rec.venue,
+        symbol: cleanSymbol,
+        result: execResult,
+      });
     }
     res.status(200).json(execResult);
   };
@@ -2248,11 +2275,21 @@ Return JSON matching:
     'XAU', 'XAG', 'ZAR', 'TRY', 'MXN', 'SGD', 'HKD', 'SEK', 'NOK',
   ]);
   const STABLE_QUOTES = new Set(['USD', 'USDT', 'USDC', 'FDUSD', 'DAI', 'BUSD']);
-  const liveMarkCache = new Map<string, { price: number; ts: number }>();
+  const liveMarkCache = new Map<string, { price: number; ts: number; staleDailyOnly?: boolean }>();
 
-  async function fetchSingleLiveMark(pair: string): Promise<number | null> {
+  async function fetchSingleLiveMark(pair: string, forLiveExecution = false): Promise<number | null> {
+    // 0. Check real-time WebSocket stream first (sub-second latency, zero REST rate limit, #8)
+    const wsTick = getWsLiveMarkPrice(pair.replace('/', ''), 10_000);
+    if (wsTick && wsTick.price > 0) {
+      return wsTick.price;
+    }
+    const rtQuote = realtimeMarketStream.getQuote(pair.replace('/', ''));
+    if (rtQuote && rtQuote.mid > 0 && Date.now() - rtQuote.updatedAt < 10_000) {
+      return rtQuote.mid;
+    }
+
     const cached = liveMarkCache.get(pair);
-    if (cached && Date.now() - cached.ts < 2000) {
+    if (cached && Date.now() - cached.ts < 2000 && (!forLiveExecution || !cached.staleDailyOnly)) {
       return cached.price;
     }
 
@@ -2275,6 +2312,7 @@ Return JSON matching:
     };
 
     let price: number | null = null;
+    let staleDailyOnly = false;
 
     if (isForexPair) {
       // 1. Swissquote institutional BBO real-time quote
@@ -2314,8 +2352,8 @@ Return JSON matching:
         }
       }
 
-      // 3. Frankfurter ECB fallback
-      if (!price && base !== 'XAU' && base !== 'XAG') {
+      // 3. Frankfurter ECB daily fallback — ONLY allowed for UI display, NEVER for live intraday execution (#20, #21)
+      if (!price && !forLiveExecution && base !== 'XAU' && base !== 'XAG') {
         try {
           const fUrl = `https://api.frankfurter.app/latest?from=${encodeURIComponent(base)}&to=${encodeURIComponent(quote)}`;
           const r = await fetchWithTimeout(fUrl, 3000);
@@ -2324,6 +2362,7 @@ Return JSON matching:
             const rate = j?.rates?.[quote];
             if (typeof rate === 'number' && Number.isFinite(rate) && rate > 0) {
               price = rate;
+              staleDailyOnly = true;
             }
           }
         } catch {
@@ -2379,10 +2418,15 @@ Return JSON matching:
     }
 
     if (price && Number.isFinite(price) && price > 0) {
-      liveMarkCache.set(pair, { price, ts: Date.now() });
+      // Bound liveMarkCache to max 80 entries (#7)
+      if (liveMarkCache.size >= 80) {
+        const oldestKey = liveMarkCache.keys().next().value;
+        if (oldestKey) liveMarkCache.delete(oldestKey);
+      }
+      liveMarkCache.set(pair, { price, ts: Date.now(), staleDailyOnly });
       return price;
     }
-    return cached?.price ?? null;
+    return cached && (!forLiveExecution || !cached.staleDailyOnly) ? cached.price : null;
   }
 
   const handleLiveMarks: express.RequestHandler = async (req, res) => {

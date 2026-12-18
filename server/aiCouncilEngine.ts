@@ -918,7 +918,10 @@ function isTransientGeminiOverloadError(err: unknown): boolean {
 }
 
 function formatCleanGeminiError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err || 'Unable to reach Gemini AI');
+  const raw = err instanceof Error ? err.message : String(err || 'Unable to reach AI provider');
+  if (/OpenRouter Free Policy/i.test(raw)) {
+    return raw.slice(0, 260);
+  }
   const lower = raw.toLowerCase();
   if (
     lower.includes('503') ||
@@ -1029,8 +1032,9 @@ async function generateCouncilContentWithRetry(params: {
       !params.ai);
 
   let lastError: unknown = new Error('AI Council request did not complete.');
+  let externalError: unknown = null;
 
-  // Path A: Run OpenAI-compatible provider (Groq / OpenRouter / DeepSeek / OpenAI) FIRST when preferred or when Gemini is not configured
+  // Path A: Run OpenAI-compatible provider (Groq / OpenRouter / xAI / DeepSeek / OpenAI) FIRST when preferred or when Gemini is not configured
   if (preferExternalFirst) {
     try {
       const ext = await generateCouncilJsonViaOpenAiCompatibleFailover({
@@ -1040,6 +1044,7 @@ async function generateCouncilContentWithRetry(params: {
       const parsed = parseCouncilJsonOutput(ext.text);
       return { text: ext.text, parsed, modelUsed: ext.modelUsed };
     } catch (err) {
+      externalError = err;
       lastError = err;
       if (!params.ai) {
         throw err;
@@ -1107,6 +1112,13 @@ async function generateCouncilContentWithRetry(params: {
     });
     const parsed = parseCouncilJsonOutput(ext.text);
     return { text: ext.text, parsed, modelUsed: ext.modelUsed };
+  }
+
+  if (externalError) {
+    const extMsg = externalError instanceof Error ? externalError.message : String(externalError);
+    if (/OpenRouter Free Policy|HTTP 401|HTTP 404|HTTP 402/i.test(extMsg)) {
+      throw externalError;
+    }
   }
 
   throw lastError;
@@ -3418,6 +3430,24 @@ async function tryExecuteDirectLocalCeoCommand(params: {
         : 'Confirmed CEO! AI 7 scheduled automatic reports (every 10 minutes and every 1 hour) are now **ACTIVE** again.',
       decisions: ['Resumed scheduled 10-minute roundtable and 1-hour audit reports.'],
       actionsExecuted: ['set_auto_reports_paused: false (10m & 1h automatic reports active)'],
+    });
+  }
+
+  // 11. Instant greetings (zero external AI dependency — replies in <10ms!)
+  if (
+    /^(hi|hello|hey|yo|mambo|habari|salamu|vipi|niaje|shikamoo|good\s+(morning|afternoon|evening)|habari\s+za\s+(asubuhi|mchana|jioni))[!.,?\s]*$/i.test(
+      trimmed
+    )
+  ) {
+    const snap = councilHostHooks.getLiveSnapshot();
+    const aiStatus = getConfiguredAiProvidersStatus();
+    const activeBrains = aiStatus.configuredProviders.map((p) => p.toUpperCase()).join(', ');
+    const autoPaused = isAutoReportsPaused(store);
+    return buildLocalReply({
+      roleId: 'coo_orchestrator',
+      content: isSwahili
+        ? `Habari CEO! Baraza la **AI 7 la Aratraders** tuko tayari kwa amri zako.\n• **Seva:** ${snap.officialPublicUrl} (Online | Errors: ${snap.unresolvedErrors.length} | Partners: ${snap.metrics.totalPartners})\n• **Taarifa za Kiotomatiki:** ${autoPaused ? 'Zimesitishwa (tunajibu ukitutuma tu)' : 'Zimewashwa'}\n• **AI Providers:** ${activeBrains || 'Local Engine'}\n\nNiambie unataka tufanye nini sasa hivi!`
+        : `Hello CEO! **Aratraders AI 7 Executive Council** is online and standing by for your orders.\n• **Server:** ${snap.officialPublicUrl} (Online | Errors: ${snap.unresolvedErrors.length} | Partners: ${snap.metrics.totalPartners})\n• **Auto-Reports:** ${autoPaused ? 'Paused (CEO-command only)' : 'Active'}\n• **AI Providers:** ${activeBrains || 'Local Engine'}\n\nWhat would you like us to build or execute?`,
     });
   }
 

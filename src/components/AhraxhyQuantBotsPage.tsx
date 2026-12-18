@@ -26,6 +26,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { useWallet } from '../context/WalletContext';
+import { getFirebaseAuthHeaders } from '../lib/firebase';
 import { TradingChart, type ChartMode, type OhlcvCandle } from './TradingChart';
 import { AhraxhyInstitutionalDesk } from './AhraxhyInstitutionalDesk';
 
@@ -463,9 +464,10 @@ export const AhraxhyQuantBotsPage: React.FC = () => {
     if (executingProposal) return;
     setExecutingProposal(true);
     try {
+      const headers = await getFirebaseAuthHeaders({ 'Content-Type': 'application/json' });
       const resp = await fetch('/api/quant/proposals/execute', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ market, symbol, timeframe: interval, manualApprove }),
       });
       const data = (await resp.json()) as {
@@ -491,8 +493,10 @@ export const AhraxhyQuantBotsPage: React.FC = () => {
 
   const handleClosePosition = async (posId: string) => {
     try {
+      const headers = await getFirebaseAuthHeaders();
       const resp = await fetch(`/api/quant/positions/${encodeURIComponent(posId)}/close`, {
         method: 'POST',
+        headers,
       });
       const data = (await resp.json()) as { ok?: boolean; error?: string };
       if (!resp.ok || !data.ok) throw new Error(data.error || 'Could not close position.');
@@ -557,9 +561,10 @@ export const AhraxhyQuantBotsPage: React.FC = () => {
   const handleAdminMutation = async (payload: Record<string, unknown>, successMsg: string) => {
     setSavingAdmin(true);
     try {
+      const headers = await getFirebaseAuthHeaders({ 'Content-Type': 'application/json' });
       const resp = await fetch('/api/quant/admin/config', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(payload),
       });
       const data = (await resp.json()) as { ok?: boolean; error?: string };
@@ -604,9 +609,10 @@ export const AhraxhyQuantBotsPage: React.FC = () => {
     if (scanningDaemon) return;
     setScanningDaemon(true);
     try {
-      const resp = await fetch('/api/quant/daemon/scan-now', { method: 'POST' });
-      const data = (await resp.json()) as { ok?: boolean; scanned?: string[]; dispatched?: number; closedByGuard?: number };
-      if (!resp.ok || !data.ok) throw new Error('Scan failed');
+      const headers = await getFirebaseAuthHeaders();
+      const resp = await fetch('/api/quant/daemon/scan-now', { method: 'POST', headers });
+      const data = (await resp.json()) as { ok?: boolean; scanned?: string[]; dispatched?: number; closedByGuard?: number; error?: string };
+      if (!resp.ok || !data.ok) throw new Error(data.error || 'Scan failed');
       pushToast(
         `Scan imekamilika (${(data.scanned || []).join(', ') || '0 pairs'}) · Dispatched: ${data.dispatched ?? 0} · Auto-Closed: ${data.closedByGuard ?? 0}`,
         'success'
@@ -624,9 +630,10 @@ export const AhraxhyQuantBotsPage: React.FC = () => {
     if (savingConnector) return;
     setSavingConnector(true);
     try {
+      const headers = await getFirebaseAuthHeaders({ 'Content-Type': 'application/json' });
       const resp = await fetch('/api/quant/live/connectors', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           venue: connVenue,
           label: connLabel,
@@ -654,9 +661,10 @@ export const AhraxhyQuantBotsPage: React.FC = () => {
 
   const handleRetestConnector = async (id: string) => {
     try {
-      const resp = await fetch(`/api/quant/live/connectors/${encodeURIComponent(id)}/test`, { method: 'POST' });
-      const data = (await resp.json()) as { ok?: boolean; message?: string };
-      pushToast(data.message || (data.ok ? 'Connection OK' : 'Connection failed'), data.ok ? 'success' : 'error');
+      const headers = await getFirebaseAuthHeaders();
+      const resp = await fetch(`/api/quant/live/connectors/${encodeURIComponent(id)}/test`, { method: 'POST', headers });
+      const data = (await resp.json()) as { ok?: boolean; message?: string; error?: string };
+      pushToast(data.message || data.error || (data.ok ? 'Connection OK' : 'Connection failed'), data.ok ? 'success' : 'error');
       await fetchOverview();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Test error', 'error');
@@ -665,7 +673,8 @@ export const AhraxhyQuantBotsPage: React.FC = () => {
 
   const handleDeleteConnector = async (id: string) => {
     try {
-      const resp = await fetch(`/api/quant/live/connectors/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const headers = await getFirebaseAuthHeaders();
+      const resp = await fetch(`/api/quant/live/connectors/${encodeURIComponent(id)}`, { method: 'DELETE', headers });
       if (!resp.ok) throw new Error('Delete failed');
       pushToast('Live connector imetolewa.', 'info');
       await fetchOverview();
@@ -681,9 +690,10 @@ export const AhraxhyQuantBotsPage: React.FC = () => {
       return;
     }
     try {
+      const headers = await getFirebaseAuthHeaders({ 'Content-Type': 'application/json' });
       const resp = await fetch('/api/quant/onchain/tx-report', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ ticketId, txHash }),
       });
       const data = (await resp.json()) as { ok?: boolean; error?: string };
@@ -699,19 +709,20 @@ export const AhraxhyQuantBotsPage: React.FC = () => {
   const handleToggleKillSwitch = async () => {
     const nextActive = !(overview?.engines.killSwitchActive ?? false);
     try {
+      const headers = await getFirebaseAuthHeaders({ 'Content-Type': 'application/json' });
       const resp = await fetch('/api/quant/admin/kill-switch', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           active: nextActive,
           reason: nextActive ? 'Owner Emergency Trading Shutdown' : '',
         }),
       });
-      const data = (await resp.json()) as { ok?: boolean };
-      if (!resp.ok || !data.ok) throw new Error('Kill-switch request failed.');
+      const data = (await resp.json()) as { ok?: boolean; error?: string };
+      if (!resp.ok || !data.ok) throw new Error(data.error || 'Kill-switch request failed.');
       pushToast(
         nextActive
-          ? 'EMERGENCY KILL-SWITCH ACTIVATED — All trading engines paused.'
+          ? 'EMERGENCY KILL-SWITCH ACTIVATED — All trading engines paused & open broker orders cancelled.'
           : 'Kill-Switch cleared. Engines remain paused until re-enabled.',
         nextActive ? 'error' : 'info'
       );

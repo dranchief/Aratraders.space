@@ -1,8 +1,12 @@
 import type express from 'express';
 import { createCipheriv, createDecipheriv, createHmac, randomBytes, timingSafeEqual } from 'crypto';
-import fs from 'fs';
 import path from 'path';
 import { recordQuantBacktestRun } from '../src/db/botRepository.ts';
+import {
+  readAtomicJsonSafe,
+  resolveHardenedMasterKey,
+  writeAtomicJsonSafe,
+} from './ahraxhyReliabilityCore.ts';
 
 export interface InstitutionalCoreHooks {
   verifySession: (req: express.Request) => {
@@ -371,10 +375,10 @@ interface CrashRecoveryStore {
 
 const DATA_DIR = path.join(process.cwd(), 'server', '.data');
 const STORE_PATH = path.join(DATA_DIR, 'ahraxhy-crash-recovery.json');
+const CORE_KEY_SEED = path.join(DATA_DIR, '.ahraxhy_core_seed');
 
 function getEncryptionKey(): Buffer {
-  const raw = (process.env.AHRAXHY_ENCRYPTION_KEY || process.env.SESSION_SECRET || 'safewallet-ahraxhy-default-dev-key-change-in-prod').trim();
-  return createHmac('sha256', 'ahraxhy-aes-256-gcm-v1').update(raw).digest();
+  return resolveHardenedMasterKey('ahraxhy-aes-256-gcm-v1');
 }
 
 export function encryptAes256Gcm(plaintext: string): string {
@@ -401,23 +405,19 @@ export function decryptAes256Gcm(payload: string): string | null {
 }
 
 function readRecoveryStore(): CrashRecoveryStore {
-  try {
-    if (fs.existsSync(STORE_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8')) as Partial<CrashRecoveryStore>;
-      return {
-        version: 1,
-        lastRecoveredAt: parsed.lastRecoveredAt || Date.now(),
-        serverBootCount: parsed.serverBootCount || 1,
-        positionsBySub: parsed.positionsBySub || {},
-        postMortemsBySub: parsed.postMortemsBySub || {},
-        propFirmBySub: parsed.propFirmBySub || {},
-        cooldownBySub: parsed.cooldownBySub || {},
-        twoFactorBySub: parsed.twoFactorBySub || {},
-        idempotencyCache: parsed.idempotencyCache || {},
-      };
-    }
-  } catch {
-    // fallback clean store
+  const parsed = readAtomicJsonSafe<Partial<CrashRecoveryStore> | null>(STORE_PATH, null);
+  if (parsed && typeof parsed === 'object') {
+    return {
+      version: 1,
+      lastRecoveredAt: parsed.lastRecoveredAt || Date.now(),
+      serverBootCount: parsed.serverBootCount || 1,
+      positionsBySub: parsed.positionsBySub || {},
+      postMortemsBySub: parsed.postMortemsBySub || {},
+      propFirmBySub: parsed.propFirmBySub || {},
+      cooldownBySub: parsed.cooldownBySub || {},
+      twoFactorBySub: parsed.twoFactorBySub || {},
+      idempotencyCache: parsed.idempotencyCache || {},
+    };
   }
   return {
     version: 1,
@@ -433,20 +433,13 @@ function readRecoveryStore(): CrashRecoveryStore {
 }
 
 function writeRecoveryStore(store: CrashRecoveryStore): void {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-    for (const key of Object.keys(store.idempotencyCache)) {
-      if (store.idempotencyCache[key].at < cutoff) {
-        delete store.idempotencyCache[key];
-      }
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  for (const key of Object.keys(store.idempotencyCache)) {
+    if (store.idempotencyCache[key].at < cutoff) {
+      delete store.idempotencyCache[key];
     }
-    const tmp = `${STORE_PATH}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
-    fs.renameSync(tmp, STORE_PATH);
-  } catch {
-    // non-fatal disk write
   }
+  writeAtomicJsonSafe(STORE_PATH, store, { mode: 0o600, keepBackup: true });
 }
 
 // ============================================================================
@@ -524,6 +517,10 @@ export function verifyTotpCode(secretBase32: string, token: string): boolean {
 const quantRateBuckets = new Map<string, number[]>();
 function checkRateLimit(bucketKey: string, maxRequests: number, windowMs: number): boolean {
   const now = Date.now();
+  if (quantRateBuckets.size > 500) {
+    const oldestKey = quantRateBuckets.keys().next().value;
+    if (oldestKey) quantRateBuckets.delete(oldestKey);
+  }
   const list = (quantRateBuckets.get(bucketKey) || []).filter((ts) => now - ts < windowMs);
   if (list.length >= maxRequests) {
     quantRateBuckets.set(bucketKey, list);
@@ -1040,6 +1037,10 @@ async function fetchBinanceKlinesPaginated(
   deduped.sort((a, b) => a.time - b.time);
   const finalBars = deduped.slice(-targetBars);
   if (finalBars.length > 0) {
+    if (klinePaginationCache.size >= 40) {
+      const oldestKey = klinePaginationCache.keys().next().value;
+      if (oldestKey) klinePaginationCache.delete(oldestKey);
+    }
     klinePaginationCache.set(cacheKey, { fetchedAt: Date.now(), bars: finalBars });
   }
   return finalBars;

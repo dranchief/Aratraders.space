@@ -80,7 +80,9 @@ const PROVIDER_CONFIGS: Record<ExternalAiProviderId, ProviderEndpointConfig> = {
 };
 
 function readProviderKey(envName: string): string {
-  const val = String(process.env[envName] || '').trim();
+  const val = String(process.env[envName] || '')
+    .replace(/\s+/g, '')
+    .trim();
   if (!val || val.startsWith('MY_') || val === 'undefined' || val === 'null') {
     return '';
   }
@@ -234,6 +236,11 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
 
           if (!res.ok) {
             const errBody = (await res.text().catch(() => '')).slice(0, 220);
+            if (providerId === 'openrouter' && /data policy|free model publication|guardrail/i.test(errBody)) {
+              throw new Error(
+                'OpenRouter Free Policy: Washa "Free model publication" kwenye https://openrouter.ai/settings/privacy ili modeli za bure zifanye kazi.'
+              );
+            }
             throw new Error(`${providerId}/${model} HTTP ${res.status}: ${errBody}`);
           }
 
@@ -270,9 +277,9 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
         };
       } catch (err) {
         lastError = err;
-        // Stop burning extra models on the same provider if account balance/key is invalid (401/402)
+        // Stop burning extra models on the same provider if account balance/key/policy blocks all models
         const errText = err instanceof Error ? err.message : String(err);
-        if (/HTTP (401|402)\b|insufficient balance/i.test(errText)) {
+        if (/HTTP (401|402)\b|insufficient balance|OpenRouter Free Policy/i.test(errText)) {
           break;
         }
       }

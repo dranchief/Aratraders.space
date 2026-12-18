@@ -3,11 +3,17 @@ import {
   createDecipheriv,
   createHmac,
   randomBytes,
-  scryptSync,
 } from 'crypto';
-import fs from 'fs';
 import path from 'path';
 import { verifyExchangeApiKeyNoWithdrawals } from './ahraxhyInstitutionalCore.ts';
+import {
+  buildTwapSlices,
+  getPersistedIdempotentOrder,
+  readAtomicJsonSafe,
+  recordPersistedIdempotentOrder,
+  resolveHardenedMasterKey,
+  writeAtomicJsonSafe,
+} from './ahraxhyReliabilityCore.ts';
 
 // ============================================================================
 // AHRAXHY QUANT AI — REAL LIVE BROKER, EXCHANGE, MT4/MT5 & NON-CUSTODIAL DEX ROUTER
@@ -67,18 +73,7 @@ const CONNECTORS_FILE = path.join(DATA_DIR, 'ahraxhy_live_connectors.json');
 const KEY_FILE = path.join(DATA_DIR, '.ahraxhy_vault_seed');
 
 function getVaultMasterKey(): Buffer {
-  const envSeed =
-    String(process.env.AHRAXHY_CONNECTOR_MASTER_KEY || '').trim() ||
-    String(process.env.AHRAXHY_EA_BRIDGE_SECRET || '').trim();
-  if (envSeed) {
-    return scryptSync(envSeed, 'ahraxhy-quant-live-vault-v1', 32);
-  }
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  if (!fs.existsSync(KEY_FILE)) {
-    fs.writeFileSync(KEY_FILE, randomBytes(32).toString('hex'), { mode: 0o600 });
-  }
-  const seed = fs.readFileSync(KEY_FILE, 'utf8').trim();
-  return scryptSync(seed, 'ahraxhy-quant-live-vault-v1', 32);
+  return resolveHardenedMasterKey('ahraxhy-quant-live-vault-v1');
 }
 
 function encryptSecret(plain: string): string {
@@ -115,22 +110,19 @@ function maskApiKey(raw: string): string {
 }
 
 function readConnectors(): StoredLiveConnector[] {
-  try {
-    if (!fs.existsSync(CONNECTORS_FILE)) return [];
-    const parsed = JSON.parse(fs.readFileSync(CONNECTORS_FILE, 'utf8')) as unknown;
-    return Array.isArray(parsed) ? (parsed as StoredLiveConnector[]) : [];
-  } catch {
-    return [];
-  }
+  const loaded = readAtomicJsonSafe<StoredLiveConnector[]>(CONNECTORS_FILE, []);
+  return Array.isArray(loaded) ? loaded : [];
 }
 
 function writeConnectors(items: StoredLiveConnector[]): void {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(CONNECTORS_FILE, JSON.stringify(items, null, 2), { mode: 0o600 });
-  } catch {
-    // non-fatal
+  writeAtomicJsonSafe(CONNECTORS_FILE, items, { mode: 0o600, keepBackup: true });
+}
+
+function formatGeoBlockedMessage(venue: string, status: number, fallbackMsg?: string): string {
+  if (status === 451 || status === 403) {
+    return `${venue} HTTP ${status} (Geo-restriction / IP policy from hosting region). Use OANDA/Bybit or non-US VPS egress IP. ${fallbackMsg || ''}`.trim();
   }
+  return fallbackMsg || `${venue} rejected request (HTTP ${status}).`;
 }
 
 function getEnvFallbackConnectors(): Array<{
@@ -554,12 +546,27 @@ export async function dispatchLiveOrderToBrokerOrExchange(params: {
   units: number;
   riskUsd: number;
   digits: number;
+  idempotencyKey?: string;
+  enableNativeTrailingStop?: boolean;
 }): Promise<LiveDispatchResult> {
+  // Crash-safe disk-persisted order idempotency check (prevents duplicate broker fills across restarts)
+  const idemKey =
+    params.idempotencyKey ||
+    `live:${params.market}:${params.symbol}:${params.side}:${Math.floor(Date.now() / 60_000)}`;
+  const cachedHit = getPersistedIdempotentOrder(idemKey);
+  const cachedOrder = cachedHit.hit ? (cachedHit.result as LiveDispatchResult | undefined) : undefined;
+  if (cachedOrder && cachedOrder.dispatched) {
+    return {
+      ...cachedOrder,
+      message: `${cachedOrder.message} (Deduplicated via disk idempotency ledger)`,
+    };
+  }
+
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 10000);
+  const timer = setTimeout(() => ac.abort(), 14000);
 
   try {
-    // 1. FOREX / METALS LIVE ROUTING -> OANDA v20 REST API (if connected)
+    // 1. FOREX / METALS LIVE ROUTING -> OANDA v20 REST API (with TWAP slicing + Native Trailing Stop)
     if (params.market === 'forex') {
       const oanda = resolveActiveConnectorCredentials('oanda');
       if (!oanda || !oanda.accountId || !oanda.apiKey) {
@@ -573,11 +580,24 @@ export async function dispatchLiveOrderToBrokerOrExchange(params: {
 
       const host = oanda.testnet ? 'https://api-fxpractice.oanda.com' : 'https://api-fxtrade.oanda.com';
       const instrument = toOandaInstrument(params.symbol);
-      // Conservative micro-unit calculation bounded by Risk Engine
       const rawUnits = Math.max(1, Math.round(params.units));
-      const signedUnits = params.side === 'BUY' ? String(rawUnits) : String(-rawUnits);
-      const bodyPayload = {
-        order: {
+      // TWAP slice large orders (> $25,000 notional) to reduce market impact & slippage
+      const twap = buildTwapSlices({
+        totalQuantity: rawUnits,
+        notionalUsd: Math.max(10, rawUnits * params.entryPrice),
+        maxSliceUsd: 25_000,
+        maxSlices: 4,
+      });
+      const slices = twap.slices;
+      const trailDist = Math.abs(params.entryPrice - params.stopLoss);
+      let lastOrderId = '';
+      let weightedFillSum = 0;
+      let filledUnits = 0;
+
+      for (const sliceUnits of slices) {
+        const unitInt = Math.max(1, Math.round(sliceUnits));
+        const signedUnits = params.side === 'BUY' ? String(unitInt) : String(-unitInt);
+        const orderObj: Record<string, unknown> = {
           type: 'MARKET',
           instrument,
           units: signedUnits,
@@ -591,144 +611,213 @@ export async function dispatchLiveOrderToBrokerOrExchange(params: {
             price: params.takeProfit.toFixed(params.digits),
             timeInForce: 'GTC',
           },
-        },
-      };
-
-      const resp = await fetch(`${host}/v3/accounts/${encodeURIComponent(oanda.accountId)}/orders`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${oanda.apiKey}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify(bodyPayload),
-        signal: ac.signal,
-      });
-
-      const json = (await resp.json().catch(() => ({}))) as {
-        orderFillTransaction?: { id?: string; price?: string };
-        orderCancelTransaction?: { reason?: string };
-        errorMessage?: string;
-      };
-
-      if (!resp.ok || !json.orderFillTransaction?.id) {
-        return {
-          dispatched: false,
-          venue: `OANDA (${oanda.testnet ? 'Practice' : 'LIVE'})`,
-          status: 'VENUE_ERROR',
-          message:
-            json.errorMessage ||
-            json.orderCancelTransaction?.reason ||
-            `OANDA rejected order (HTTP ${resp.status}).`,
         };
+        if (params.enableNativeTrailingStop !== false && trailDist > 0) {
+          orderObj.trailingStopLossOnFill = {
+            distance: Math.max(trailDist * 0.9, Math.pow(10, -params.digits) * 5).toFixed(params.digits),
+            timeInForce: 'GTC',
+          };
+        }
+
+        const resp = await fetch(`${host}/v3/accounts/${encodeURIComponent(oanda.accountId)}/orders`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${oanda.apiKey}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({ order: orderObj }),
+          signal: ac.signal,
+        });
+
+        const json = (await resp.json().catch(() => ({}))) as {
+          orderFillTransaction?: { id?: string; price?: string };
+          orderCancelTransaction?: { reason?: string };
+          errorMessage?: string;
+        };
+
+        if (!resp.ok || !json.orderFillTransaction?.id) {
+          if (filledUnits > 0) break;
+          return {
+            dispatched: false,
+            venue: `OANDA (${oanda.testnet ? 'Practice' : 'LIVE'})`,
+            status: 'VENUE_ERROR',
+            message: formatGeoBlockedMessage(
+              'OANDA',
+              resp.status,
+              json.errorMessage || json.orderCancelTransaction?.reason
+            ),
+          };
+        }
+
+        lastOrderId = json.orderFillTransaction.id;
+        const px = Number(json.orderFillTransaction.price || params.entryPrice);
+        weightedFillSum += px * unitInt;
+        filledUnits += unitInt;
       }
 
-      return {
+      const avgFill = filledUnits > 0 ? weightedFillSum / filledUnits : params.entryPrice;
+      const out: LiveDispatchResult = {
         dispatched: true,
         venue: `OANDA/${oanda.testnet ? 'PRACTICE' : 'LIVE'}`,
         status: 'FILLED_LIVE',
-        externalOrderId: json.orderFillTransaction.id,
-        fillPrice: Number(json.orderFillTransaction.price || params.entryPrice),
-        message: `Live OANDA order filled (#${json.orderFillTransaction.id}) with broker-side Hard SL & TP attached.`,
+        externalOrderId: lastOrderId,
+        fillPrice: Number(avgFill.toFixed(params.digits)),
+        message: `Live OANDA order filled (#${lastOrderId}${slices.length > 1 ? ` · TWAP ${slices.length} slices` : ''}) with broker-side Hard SL, TP & Native Trailing Stop.`,
       };
+      recordPersistedIdempotentOrder({
+        rawKey: idemKey,
+        venue: out.venue,
+        symbol: params.symbol,
+        result: out,
+      });
+      return out;
     }
 
-    // 2. CRYPTO LIVE ROUTING -> BYBIT V5 UNIFIED OR BINANCE SPOT (if connected)
+    // 2. CRYPTO LIVE ROUTING -> BYBIT V5 UNIFIED OR BINANCE SPOT (with TWAP slicing + Geo-block diagnostics)
     const bybit = resolveActiveConnectorCredentials('bybit');
     if (bybit && bybit.apiKey && bybit.apiSecret) {
       const host = bybit.testnet ? 'https://api-testnet.bybit.com' : 'https://api.bybit.com';
-      const ts = String(Date.now());
-      const recv = '5000';
-      const notionalUsd = Math.max(10, Math.min(params.riskUsd * 4, 2500));
-      const qty = Math.max(0.0001, notionalUsd / Math.max(1e-8, params.entryPrice));
-      const orderBody = JSON.stringify({
-        category: 'spot',
-        symbol: params.symbol,
-        side: params.side === 'BUY' ? 'Buy' : 'Sell',
-        orderType: 'Market',
-        qty: params.side === 'BUY' ? notionalUsd.toFixed(2) : qty.toFixed(5),
-        marketUnit: params.side === 'BUY' ? 'quoteCoin' : 'baseCoin',
-        stopLoss: params.stopLoss.toFixed(params.digits),
-        takeProfit: params.takeProfit.toFixed(params.digits),
+      const totalNotionalUsd = Math.max(10, Math.min(params.riskUsd * 4, 2500));
+      const twap = buildTwapSlices({
+        totalQuantity: totalNotionalUsd,
+        notionalUsd: totalNotionalUsd,
+        maxSliceUsd: 1000,
+        maxSlices: 3,
       });
-      const sig = createHmac('sha256', bybit.apiSecret).update(`${ts}${bybit.apiKey}${recv}${orderBody}`).digest('hex');
+      const slices = twap.slices;
+      let lastOrderId = '';
+      let filledSlices = 0;
 
-      const resp = await fetch(`${host}/v5/order/create`, {
-        method: 'POST',
-        headers: {
-          'X-BAPI-API-KEY': bybit.apiKey,
-          'X-BAPI-TIMESTAMP': ts,
-          'X-BAPI-RECV-WINDOW': recv,
-          'X-BAPI-SIGN': sig,
-          'Content-Type': 'application/json',
-        },
-        body: orderBody,
-        signal: ac.signal,
-      });
-      const json = (await resp.json().catch(() => ({}))) as {
-        retCode?: number;
-        retMsg?: string;
-        result?: { orderId?: string };
-      };
-      if (!resp.ok || json.retCode !== 0 || !json.result?.orderId) {
-        return {
-          dispatched: false,
-          venue: `BYBIT/${bybit.testnet ? 'TESTNET' : 'LIVE'}`,
-          status: 'VENUE_ERROR',
-          message: json.retMsg || `Bybit order rejected (HTTP ${resp.status}).`,
+      for (const sliceNotional of slices) {
+        const ts = String(Date.now());
+        const recv = '5000';
+        const qty = Math.max(0.0001, sliceNotional / Math.max(1e-8, params.entryPrice));
+        const orderBody = JSON.stringify({
+          category: 'spot',
+          symbol: params.symbol,
+          side: params.side === 'BUY' ? 'Buy' : 'Sell',
+          orderType: 'Market',
+          qty: params.side === 'BUY' ? sliceNotional.toFixed(2) : qty.toFixed(5),
+          marketUnit: params.side === 'BUY' ? 'quoteCoin' : 'baseCoin',
+          stopLoss: params.stopLoss.toFixed(params.digits),
+          takeProfit: params.takeProfit.toFixed(params.digits),
+        });
+        const sig = createHmac('sha256', bybit.apiSecret).update(`${ts}${bybit.apiKey}${recv}${orderBody}`).digest('hex');
+
+        const resp = await fetch(`${host}/v5/order/create`, {
+          method: 'POST',
+          headers: {
+            'X-BAPI-API-KEY': bybit.apiKey,
+            'X-BAPI-TIMESTAMP': ts,
+            'X-BAPI-RECV-WINDOW': recv,
+            'X-BAPI-SIGN': sig,
+            'Content-Type': 'application/json',
+          },
+          body: orderBody,
+          signal: ac.signal,
+        });
+        const json = (await resp.json().catch(() => ({}))) as {
+          retCode?: number;
+          retMsg?: string;
+          result?: { orderId?: string };
         };
+        if (!resp.ok || json.retCode !== 0 || !json.result?.orderId) {
+          if (filledSlices > 0) break;
+          return {
+            dispatched: false,
+            venue: `BYBIT/${bybit.testnet ? 'TESTNET' : 'LIVE'}`,
+            status: 'VENUE_ERROR',
+            message: formatGeoBlockedMessage('Bybit', resp.status, json.retMsg),
+          };
+        }
+        lastOrderId = json.result.orderId;
+        filledSlices++;
       }
-      return {
+
+      const out: LiveDispatchResult = {
         dispatched: true,
         venue: `BYBIT/${bybit.testnet ? 'TESTNET' : 'LIVE'}`,
         status: 'FILLED_LIVE',
-        externalOrderId: json.result.orderId,
+        externalOrderId: lastOrderId,
         fillPrice: params.entryPrice,
-        message: `Live Bybit V5 order submitted (#${json.result.orderId}) with Hard SL & TP attached.`,
+        message: `Live Bybit V5 order submitted (#${lastOrderId}${filledSlices > 1 ? ` · TWAP ${filledSlices} slices` : ''}) with Hard SL & TP attached.`,
       };
+      recordPersistedIdempotentOrder({
+        rawKey: idemKey,
+        venue: out.venue,
+        symbol: params.symbol,
+        result: out,
+      });
+      return out;
     }
 
     const binance = resolveActiveConnectorCredentials('binance');
     if (binance && binance.apiKey && binance.apiSecret) {
       const host = binance.testnet ? 'https://testnet.binance.vision' : 'https://api.binance.com';
-      const notionalUsd = Math.max(12, Math.min(params.riskUsd * 4, 2500));
-      const qtyParam =
-        params.side === 'BUY'
-          ? `quoteOrderQty=${notionalUsd.toFixed(2)}`
-          : `quantity=${Math.max(0.0001, notionalUsd / Math.max(1e-8, params.entryPrice)).toFixed(5)}`;
-      const qs = `symbol=${encodeURIComponent(params.symbol)}&side=${params.side}&type=MARKET&${qtyParam}&timestamp=${Date.now()}&recvWindow=5000`;
-      const sig = createHmac('sha256', binance.apiSecret).update(qs).digest('hex');
-
-      const resp = await fetch(`${host}/api/v3/order?${qs}&signature=${sig}`, {
-        method: 'POST',
-        headers: {
-          'X-MBX-APIKEY': binance.apiKey,
-          Accept: 'application/json',
-        },
-        signal: ac.signal,
+      const totalNotionalUsd = Math.max(12, Math.min(params.riskUsd * 4, 2500));
+      const twap = buildTwapSlices({
+        totalQuantity: totalNotionalUsd,
+        notionalUsd: totalNotionalUsd,
+        maxSliceUsd: 1000,
+        maxSlices: 3,
       });
-      const json = (await resp.json().catch(() => ({}))) as {
-        orderId?: number;
-        fills?: Array<{ price?: string }>;
-        msg?: string;
-      };
-      if (!resp.ok || !json.orderId) {
-        return {
-          dispatched: false,
-          venue: `BINANCE/${binance.testnet ? 'TESTNET' : 'LIVE'}`,
-          status: 'VENUE_ERROR',
-          message: json.msg || `Binance order rejected (HTTP ${resp.status}).`,
+      const slices = twap.slices;
+      let lastOrderId = '';
+      let fillPriceSum = 0;
+      let filledSlices = 0;
+
+      for (const sliceNotional of slices) {
+        const qtyParam =
+          params.side === 'BUY'
+            ? `quoteOrderQty=${sliceNotional.toFixed(2)}`
+            : `quantity=${Math.max(0.0001, sliceNotional / Math.max(1e-8, params.entryPrice)).toFixed(5)}`;
+        const qs = `symbol=${encodeURIComponent(params.symbol)}&side=${params.side}&type=MARKET&${qtyParam}&timestamp=${Date.now()}&recvWindow=5000`;
+        const sig = createHmac('sha256', binance.apiSecret).update(qs).digest('hex');
+
+        const resp = await fetch(`${host}/api/v3/order?${qs}&signature=${sig}`, {
+          method: 'POST',
+          headers: {
+            'X-MBX-APIKEY': binance.apiKey,
+            Accept: 'application/json',
+          },
+          signal: ac.signal,
+        });
+        const json = (await resp.json().catch(() => ({}))) as {
+          orderId?: number;
+          fills?: Array<{ price?: string }>;
+          msg?: string;
         };
+        if (!resp.ok || !json.orderId) {
+          if (filledSlices > 0) break;
+          return {
+            dispatched: false,
+            venue: `BINANCE/${binance.testnet ? 'TESTNET' : 'LIVE'}`,
+            status: 'VENUE_ERROR',
+            message: formatGeoBlockedMessage('Binance', resp.status, json.msg),
+          };
+        }
+        lastOrderId = String(json.orderId);
+        fillPriceSum += Number(json.fills?.[0]?.price || params.entryPrice);
+        filledSlices++;
       }
-      const fillPrice = Number(json.fills?.[0]?.price || params.entryPrice);
-      return {
+
+      const avgFill = filledSlices > 0 ? fillPriceSum / filledSlices : params.entryPrice;
+      const out: LiveDispatchResult = {
         dispatched: true,
         venue: `BINANCE/${binance.testnet ? 'TESTNET' : 'LIVE'}`,
         status: 'FILLED_LIVE',
-        externalOrderId: String(json.orderId),
-        fillPrice,
-        message: `Live Binance Spot order filled (#${json.orderId}) @ ${fillPrice}. Server daemon tracking Hard SL/TP.`,
+        externalOrderId: lastOrderId,
+        fillPrice: Number(avgFill.toFixed(params.digits)),
+        message: `Live Binance Spot order filled (#${lastOrderId}${filledSlices > 1 ? ` · TWAP ${filledSlices} slices` : ''}) @ ${avgFill.toFixed(params.digits)}. Server daemon tracking Hard SL/TP.`,
       };
+      recordPersistedIdempotentOrder({
+        rawKey: idemKey,
+        venue: out.venue,
+        symbol: params.symbol,
+        result: out,
+      });
+      return out;
     }
 
     return {
@@ -747,4 +836,287 @@ export async function dispatchLiveOrderToBrokerOrExchange(params: {
   } finally {
     clearTimeout(timer);
   }
+}
+
+// ============================================================================
+// KILL-SWITCH OPEN ORDER CANCELLATION ACROSS LIVE BROKERS / EXCHANGES (#37)
+// ============================================================================
+export async function cancelAllOpenBrokerOrders(openSymbols: string[] = []): Promise<{
+  cancelledCount: number;
+  venueReports: Array<{ venue: string; ok: boolean; detail: string }>;
+}> {
+  const venueReports: Array<{ venue: string; ok: boolean; detail: string }> = [];
+  let cancelledCount = 0;
+
+  // 1. OANDA: Cancel all pending orders
+  const oanda = resolveActiveConnectorCredentials('oanda');
+  if (oanda && oanda.accountId && oanda.apiKey) {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 7000);
+    try {
+      const host = oanda.testnet ? 'https://api-fxpractice.oanda.com' : 'https://api-fxtrade.oanda.com';
+      const listRes = await fetch(`${host}/v3/accounts/${encodeURIComponent(oanda.accountId)}/pendingOrders`, {
+        headers: { Authorization: `Bearer ${oanda.apiKey}`, Accept: 'application/json' },
+        signal: ac.signal,
+      });
+      if (listRes.ok) {
+        const j = (await listRes.json()) as { orders?: Array<{ id?: string }> };
+        const pending = j.orders || [];
+        let oandaCancelled = 0;
+        for (const ord of pending.slice(0, 20)) {
+          if (!ord.id) continue;
+          const cRes = await fetch(
+            `${host}/v3/accounts/${encodeURIComponent(oanda.accountId)}/orders/${encodeURIComponent(ord.id)}/cancel`,
+            {
+              method: 'PUT',
+              headers: { Authorization: `Bearer ${oanda.apiKey}`, Accept: 'application/json' },
+              signal: ac.signal,
+            }
+          ).catch(() => null);
+          if (cRes?.ok) {
+            oandaCancelled++;
+            cancelledCount++;
+          }
+        }
+        venueReports.push({
+          venue: 'OANDA',
+          ok: true,
+          detail: `Cancelled ${oandaCancelled}/${pending.length} pending OANDA orders.`,
+        });
+      } else {
+        venueReports.push({ venue: 'OANDA', ok: false, detail: `HTTP ${listRes.status}` });
+      }
+    } catch (err) {
+      venueReports.push({ venue: 'OANDA', ok: false, detail: err instanceof Error ? err.message : 'Timeout' });
+    } finally {
+      clearTimeout(t);
+    }
+  }
+
+  // 2. Bybit V5: Cancel all open spot/linear orders
+  const bybit = resolveActiveConnectorCredentials('bybit');
+  if (bybit && bybit.apiKey && bybit.apiSecret) {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 7000);
+    try {
+      const host = bybit.testnet ? 'https://api-testnet.bybit.com' : 'https://api.bybit.com';
+      const bodyStr = JSON.stringify({ category: 'spot' });
+      const ts = String(Date.now());
+      const recv = '5000';
+      const sig = createHmac('sha256', bybit.apiSecret).update(`${ts}${bybit.apiKey}${recv}${bodyStr}`).digest('hex');
+      const r = await fetch(`${host}/v5/order/cancel-all`, {
+        method: 'POST',
+        headers: {
+          'X-BAPI-API-KEY': bybit.apiKey,
+          'X-BAPI-TIMESTAMP': ts,
+          'X-BAPI-RECV-WINDOW': recv,
+          'X-BAPI-SIGN': sig,
+          'Content-Type': 'application/json',
+        },
+        body: bodyStr,
+        signal: ac.signal,
+      });
+      const j = (await r.json().catch(() => ({}))) as { retCode?: number; retMsg?: string; result?: { list?: unknown[] } };
+      const count = Array.isArray(j.result?.list) ? j.result!.list!.length : 0;
+      cancelledCount += count;
+      venueReports.push({
+        venue: 'BYBIT',
+        ok: r.ok && j.retCode === 0,
+        detail: r.ok && j.retCode === 0 ? `Cancelled ${count} Bybit open order(s).` : j.retMsg || `HTTP ${r.status}`,
+      });
+    } catch (err) {
+      venueReports.push({ venue: 'BYBIT', ok: false, detail: err instanceof Error ? err.message : 'Timeout' });
+    } finally {
+      clearTimeout(t);
+    }
+  }
+
+  // 3. Binance Spot: Cancel open orders for tracked symbols
+  const binance = resolveActiveConnectorCredentials('binance');
+  if (binance && binance.apiKey && binance.apiSecret && openSymbols.length > 0) {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 7000);
+    try {
+      const host = binance.testnet ? 'https://testnet.binance.vision' : 'https://api.binance.com';
+      const uniqueSyms = Array.from(new Set(openSymbols.filter((s) => /USDT$|USDC$/i.test(s)))).slice(0, 6);
+      let binCancelled = 0;
+      for (const sym of uniqueSyms) {
+        const qs = `symbol=${encodeURIComponent(sym)}&timestamp=${Date.now()}&recvWindow=5000`;
+        const sig = createHmac('sha256', binance.apiSecret).update(qs).digest('hex');
+        const r = await fetch(`${host}/api/v3/openOrders?${qs}&signature=${sig}`, {
+          method: 'DELETE',
+          headers: { 'X-MBX-APIKEY': binance.apiKey, Accept: 'application/json' },
+          signal: ac.signal,
+        }).catch(() => null);
+        if (r?.ok) {
+          const arr = (await r.json().catch(() => [])) as unknown[];
+          binCancelled += Array.isArray(arr) ? arr.length : 1;
+        }
+      }
+      cancelledCount += binCancelled;
+      venueReports.push({
+        venue: 'BINANCE',
+        ok: true,
+        detail: `Cancelled ${binCancelled} Binance open order(s) across ${uniqueSyms.length} symbol(s).`,
+      });
+    } catch (err) {
+      venueReports.push({ venue: 'BINANCE', ok: false, detail: err instanceof Error ? err.message : 'Timeout' });
+    } finally {
+      clearTimeout(t);
+    }
+  }
+
+  return { cancelledCount, venueReports };
+}
+
+// ============================================================================
+// REAL BROKER POSITION & MARGIN / LIQUIDATION RECONCILIATION (#11, #36)
+// ============================================================================
+export interface BrokerMarginReconciliationResult {
+  checkedAt: number;
+  criticalMarginDanger: boolean;
+  dangerReason: string | null;
+  venues: Array<{
+    venue: string;
+    connected: boolean;
+    equityUsd: number | null;
+    marginUsagePct: number | null;
+    openBrokerTrades: number | null;
+    status: 'HEALTHY' | 'WARNING' | 'CRITICAL_MARGIN' | 'UNREACHABLE';
+    note: string;
+  }>;
+}
+
+export async function reconcileBrokerPositionsAndMargin(): Promise<BrokerMarginReconciliationResult> {
+  const venues: BrokerMarginReconciliationResult['venues'] = [];
+  let criticalMarginDanger = false;
+  let dangerReason: string | null = null;
+
+  // 1. OANDA Live Account Summary & Margin Closeout Health
+  const oanda = resolveActiveConnectorCredentials('oanda');
+  if (oanda && oanda.accountId && oanda.apiKey) {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 6000);
+    try {
+      const host = oanda.testnet ? 'https://api-fxpractice.oanda.com' : 'https://api-fxtrade.oanda.com';
+      const r = await fetch(`${host}/v3/accounts/${encodeURIComponent(oanda.accountId)}/summary`, {
+        headers: { Authorization: `Bearer ${oanda.apiKey}`, Accept: 'application/json' },
+        signal: ac.signal,
+      });
+      if (r.ok) {
+        const j = (await r.json()) as {
+          account?: {
+            NAV?: string;
+            marginCloseoutPercent?: string;
+            openTradeCount?: number;
+          };
+        };
+        const nav = Number(j.account?.NAV || 0);
+        const marginPct = Number(j.account?.marginCloseoutPercent || 0) * 100;
+        const openTrades = Number(j.account?.openTradeCount || 0);
+        const status =
+          marginPct >= 75 ? 'CRITICAL_MARGIN' : marginPct >= 50 ? 'WARNING' : 'HEALTHY';
+        if (status === 'CRITICAL_MARGIN') {
+          criticalMarginDanger = true;
+          dangerReason = `OANDA Margin Closeout at ${marginPct.toFixed(1)}% (>=75% danger threshold).`;
+        }
+        venues.push({
+          venue: `OANDA/${oanda.testnet ? 'PRACTICE' : 'LIVE'}`,
+          connected: true,
+          equityUsd: Number.isFinite(nav) ? Number(nav.toFixed(2)) : null,
+          marginUsagePct: Number(marginPct.toFixed(2)),
+          openBrokerTrades: openTrades,
+          status,
+          note: `NAV $${nav.toFixed(2)} | Margin ${marginPct.toFixed(1)}% | Open trades: ${openTrades}`,
+        });
+      } else {
+        venues.push({
+          venue: 'OANDA',
+          connected: false,
+          equityUsd: null,
+          marginUsagePct: null,
+          openBrokerTrades: null,
+          status: 'UNREACHABLE',
+          note: `HTTP ${r.status}`,
+        });
+      }
+    } catch {
+      venues.push({
+        venue: 'OANDA',
+        connected: false,
+        equityUsd: null,
+        marginUsagePct: null,
+        openBrokerTrades: null,
+        status: 'UNREACHABLE',
+        note: 'Timeout checking OANDA margin summary',
+      });
+    } finally {
+      clearTimeout(t);
+    }
+  }
+
+  // 2. Bybit V5 Unified Maintenance Margin Rate (accountMMRate)
+  const bybit = resolveActiveConnectorCredentials('bybit');
+  if (bybit && bybit.apiKey && bybit.apiSecret) {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 6000);
+    try {
+      const host = bybit.testnet ? 'https://api-testnet.bybit.com' : 'https://api.bybit.com';
+      const ts = String(Date.now());
+      const recv = '5000';
+      const qs = 'accountType=UNIFIED';
+      const sig = createHmac('sha256', bybit.apiSecret).update(`${ts}${bybit.apiKey}${recv}${qs}`).digest('hex');
+      const r = await fetch(`${host}/v5/account/wallet-balance?${qs}`, {
+        headers: {
+          'X-BAPI-API-KEY': bybit.apiKey,
+          'X-BAPI-TIMESTAMP': ts,
+          'X-BAPI-RECV-WINDOW': recv,
+          'X-BAPI-SIGN': sig,
+        },
+        signal: ac.signal,
+      });
+      if (r.ok) {
+        const j = (await r.json()) as {
+          retCode?: number;
+          result?: { list?: Array<{ totalEquity?: string; accountMMRate?: string }> };
+        };
+        const acct = j.result?.list?.[0];
+        const eq = Number(acct?.totalEquity || 0);
+        const mmRatePct = Number(acct?.accountMMRate || 0) * 100;
+        const status = mmRatePct >= 75 ? 'CRITICAL_MARGIN' : mmRatePct >= 50 ? 'WARNING' : 'HEALTHY';
+        if (status === 'CRITICAL_MARGIN') {
+          criticalMarginDanger = true;
+          dangerReason = `Bybit Unified Maintenance Margin at ${mmRatePct.toFixed(1)}% (>=75% liquidation risk).`;
+        }
+        venues.push({
+          venue: `BYBIT/${bybit.testnet ? 'TESTNET' : 'LIVE'}`,
+          connected: j.retCode === 0,
+          equityUsd: Number.isFinite(eq) ? Number(eq.toFixed(2)) : null,
+          marginUsagePct: Number(mmRatePct.toFixed(2)),
+          openBrokerTrades: null,
+          status,
+          note: `Equity $${eq.toFixed(2)} | MM Rate ${mmRatePct.toFixed(1)}%`,
+        });
+      }
+    } catch {
+      venues.push({
+        venue: 'BYBIT',
+        connected: false,
+        equityUsd: null,
+        marginUsagePct: null,
+        openBrokerTrades: null,
+        status: 'UNREACHABLE',
+        note: 'Timeout checking Bybit margin health',
+      });
+    } finally {
+      clearTimeout(t);
+    }
+  }
+
+  return {
+    checkedAt: Date.now(),
+    criticalMarginDanger,
+    dangerReason,
+    venues,
+  };
 }

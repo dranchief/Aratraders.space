@@ -4,13 +4,48 @@ import fs from 'fs';
 import path from 'path';
 import { realtimeMarketStream } from './ahraxhyInstitutionalCore.ts';
 import {
+  cancelAllOpenBrokerOrders,
   deleteLiveConnector,
   dispatchLiveOrderToBrokerOrExchange,
   listPublicLiveConnectors,
+  reconcileBrokerPositionsAndMargin,
   retestLiveConnector,
   saveAndVerifyLiveConnector,
+  type BrokerMarginReconciliationResult,
   type LiveConnectorVenue,
 } from './ahraxhyLiveBridge.ts';
+import {
+  checkEconomicNewsBlackout,
+  computeAdaptiveMetaLearnerSignal,
+  dispatchEmergencyAlert,
+  estimateDynamicSlippageBps,
+  evaluateLiveCorrelationGuard,
+  getEncryptionHardeningStatus,
+  getIdempotencyLedgerStats,
+  getMevProtectedRpcUrl,
+  getRecentEmergencyAlerts,
+  getUserBotIsolationRecord,
+  getWsLiveMarkPrice,
+  getWsStreamStatus,
+  listIsolatedUsersCount,
+  readAtomicJsonSafe,
+  runInstitutionalWalkForwardAndMonteCarlo,
+  startLiveMarkWebSocketStream,
+  updateUserBotIsolationRecord,
+  writeAtomicJsonSafe,
+} from './ahraxhyReliabilityCore.ts';
+
+export interface QuantAuthHooks {
+  verifyFirebaseAdminIdToken?: (
+    idToken: string | undefined
+  ) => Promise<{ ok: boolean; email?: string; uid?: string }>;
+  verifyFirebaseUserIdToken?: (
+    idToken: string | undefined
+  ) => Promise<{ ok: boolean; email?: string; uid?: string; isFounderAdmin?: boolean }>;
+  verifyBotSessionToken?: (
+    req: Request
+  ) => { sub: string; plan: string; tier: string } | null;
+}
 
 // ============================================================================
 // AHRAXHY QUANT AI — INSTITUTIONAL MULTI-MARKET AUTONOMOUS TRADING ENGINE
@@ -159,6 +194,8 @@ export interface PendingDexSwapTicket {
   confidenceScore: number;
   status: 'AWAITING_WALLET_SIGN' | 'BROADCAST_CONFIRMED' | 'CANCELLED';
   txHash?: string;
+  mevProtectedRpc?: string;
+  mevProvider?: string;
   createdAt: number;
 }
 
@@ -498,48 +535,39 @@ function createInitialState(): QuantEngineState {
 let quantState: QuantEngineState = loadQuantState();
 
 function loadQuantState(): QuantEngineState {
-  try {
-    if (fs.existsSync(STATE_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as Partial<QuantEngineState>;
-      const base = createInitialState();
-      return {
-        ...base,
-        ...parsed,
-        autonomousBotRunning: typeof parsed.autonomousBotRunning === 'boolean' ? parsed.autonomousBotRunning : true,
-        autoScansCompleted: Number(parsed.autoScansCompleted || 0),
-        lastAutoScanAt: parsed.lastAutoScanAt ?? null,
-        riskConfig: {
-          ...base.riskConfig,
-          ...(parsed.riskConfig || {}),
-          requireHardStopLoss: true,
-          forbidMartingaleGrid: true,
-        },
-        strategies:
-          Array.isArray(parsed.strategies) && parsed.strategies.length === 12
-            ? parsed.strategies
-            : base.strategies,
-        connectedTerminals: Array.isArray(parsed.connectedTerminals) ? parsed.connectedTerminals : [],
-        pendingEaOrders: Array.isArray(parsed.pendingEaOrders) ? parsed.pendingEaOrders.slice(0, 30) : [],
-        pendingDexTickets: Array.isArray(parsed.pendingDexTickets) ? parsed.pendingDexTickets.slice(0, 30) : [],
-        proposals: Array.isArray(parsed.proposals) ? parsed.proposals.slice(0, 50) : [],
-        positions: Array.isArray(parsed.positions) ? parsed.positions.slice(0, 100) : [],
-        auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs.slice(0, 120) : base.auditLogs,
-        recentOrderKeys: parsed.recentOrderKeys || {},
-      };
-    }
-  } catch {
-    // start clean
+  const base = createInitialState();
+  const parsed = readAtomicJsonSafe<Partial<QuantEngineState> | null>(STATE_FILE, null);
+  if (parsed && typeof parsed === 'object') {
+    return {
+      ...base,
+      ...parsed,
+      autonomousBotRunning: typeof parsed.autonomousBotRunning === 'boolean' ? parsed.autonomousBotRunning : true,
+      autoScansCompleted: Number(parsed.autoScansCompleted || 0),
+      lastAutoScanAt: parsed.lastAutoScanAt ?? null,
+      riskConfig: {
+        ...base.riskConfig,
+        ...(parsed.riskConfig || {}),
+        requireHardStopLoss: true,
+        forbidMartingaleGrid: true,
+      },
+      strategies:
+        Array.isArray(parsed.strategies) && parsed.strategies.length === 12
+          ? parsed.strategies
+          : base.strategies,
+      connectedTerminals: Array.isArray(parsed.connectedTerminals) ? parsed.connectedTerminals : [],
+      pendingEaOrders: Array.isArray(parsed.pendingEaOrders) ? parsed.pendingEaOrders.slice(0, 30) : [],
+      pendingDexTickets: Array.isArray(parsed.pendingDexTickets) ? parsed.pendingDexTickets.slice(0, 30) : [],
+      proposals: Array.isArray(parsed.proposals) ? parsed.proposals.slice(0, 50) : [],
+      positions: Array.isArray(parsed.positions) ? parsed.positions.slice(0, 100) : [],
+      auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs.slice(0, 120) : base.auditLogs,
+      recentOrderKeys: parsed.recentOrderKeys || {},
+    };
   }
-  return createInitialState();
+  return base;
 }
 
 function saveQuantState(): void {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(STATE_FILE, JSON.stringify(quantState, null, 2), 'utf8');
-  } catch {
-    // non-fatal
-  }
+  writeAtomicJsonSafe(STATE_FILE, quantState);
 }
 
 function appendAudit(
@@ -795,6 +823,11 @@ async function fetchRealMarketCandles(
 
   candles = candles.slice(-limit);
   if (candles.length > 0) {
+    // Bound in-memory candle cache to max 60 entries for shared-hosting RAM stability (#7)
+    if (candleCache.size >= 60) {
+      const oldestKey = candleCache.keys().next().value;
+      if (oldestKey) candleCache.delete(oldestKey);
+    }
     candleCache.set(key, { ts: Date.now(), candles });
   }
   return candles;
@@ -812,6 +845,8 @@ function evaluateUnifiedRiskEngine(input: {
   takeProfit: number;
   spreadBps: number;
   slippageBps: number;
+  recentCloses?: number[];
+  userId?: string;
 }): {
   approved: boolean;
   riskUsd: number;
@@ -846,6 +881,43 @@ function evaluateUnifiedRiskEngine(input: {
     return g === corrGroup;
   }).length;
 
+  // Dynamic Pearson Correlation + FX Base/Quote Directional Overlap Guard (#31)
+  const cachedSeriesBySymbol: Record<string, number[]> = {};
+  for (const [k, v] of candleCache.entries()) {
+    const parts = k.split('|');
+    if (parts[1] && v.candles.length >= 20 && !cachedSeriesBySymbol[parts[1]]) {
+      cachedSeriesBySymbol[parts[1]] = v.candles.map((c) => c.close);
+    }
+  }
+  const liveCorrCheck =
+    input.action === 'BUY' || input.action === 'SELL'
+      ? evaluateLiveCorrelationGuard({
+          candidateSymbol: input.symbol,
+          candidateSide: input.action,
+          candidateCloses: input.recentCloses || cachedSeriesBySymbol[input.symbol] || [],
+          openPositions: openPositions.map((p) => ({
+            symbol: p.symbol,
+            side: p.side,
+            closes: cachedSeriesBySymbol[p.symbol] || [],
+          })),
+          maxCorrelatedExposure: cfg.maxCorrelatedExposure,
+          correlationThreshold: 0.82,
+        })
+      : {
+          passed: true,
+          maxAbsCorrelation: 0,
+          correlatedPairs: [],
+          sameCurrencyDirectionCount: 0,
+          detail: 'No trade direction',
+        };
+
+  // High-Impact Economic News & Rollover Spread-Spike Blackout Filter (#24)
+  const newsBlackout = checkEconomicNewsBlackout(input.symbol);
+
+  // Per-User Multi-Tenant Isolation Guard (#5, #40)
+  const tenantRec = input.userId ? getUserBotIsolationRecord(input.userId) : null;
+  const tenantKillClear = !tenantRec?.killSwitchActive;
+
   const riskDist = Math.abs(input.entryPrice - input.stopLoss);
   const rewardDist = Math.abs(input.takeProfit - input.entryPrice);
   const rewardRisk = riskDist > 0 ? Number((rewardDist / riskDist).toFixed(2)) : 0;
@@ -867,13 +939,24 @@ function evaluateUnifiedRiskEngine(input: {
   const checks: Array<{ rule: string; passed: boolean; detail: string }> = [
     {
       rule: 'Emergency Kill-Switch',
-      passed: !quantState.killSwitchActive,
-      detail: quantState.killSwitchActive ? `Tripped: ${quantState.killSwitchReason}` : 'Clear',
+      passed: !quantState.killSwitchActive && tenantKillClear,
+      detail: quantState.killSwitchActive
+        ? `Tripped: ${quantState.killSwitchReason}`
+        : !tenantKillClear
+          ? `User Kill-Switch Active: ${tenantRec?.killSwitchReason || 'Locked'}`
+          : 'Clear',
     },
     {
       rule: 'Market Engine Active',
       passed: engineOn,
       detail: engineOn ? `${input.market.toUpperCase()} Engine ON` : `${input.market.toUpperCase()} Engine Paused`,
+    },
+    {
+      rule: 'Economic News & Rollover Blackout',
+      passed: !newsBlackout.blocked,
+      detail: newsBlackout.blocked
+        ? `${newsBlackout.activeEvent || 'Macro Blackout'}: ${newsBlackout.detail}`
+        : 'No high-impact news blackout window active',
     },
     {
       rule: 'Mandatory Hard Stop-Loss & Bracket',
@@ -901,9 +984,11 @@ function evaluateUnifiedRiskEngine(input: {
       detail: `${openPositions.length} / ${cfg.maxOpenPositions} open`,
     },
     {
-      rule: 'Correlated Exposure Cap',
-      passed: sameCorrOpen < cfg.maxCorrelatedExposure,
-      detail: `${sameCorrOpen} / ${cfg.maxCorrelatedExposure} in ${corrGroup}`,
+      rule: 'Live Pearson Correlation & Exposure Cap',
+      passed: sameCorrOpen < cfg.maxCorrelatedExposure && liveCorrCheck.passed,
+      detail: !liveCorrCheck.passed
+        ? liveCorrCheck.detail
+        : `${sameCorrOpen} / ${cfg.maxCorrelatedExposure} in ${corrGroup} (r=${liveCorrCheck.maxAbsCorrelation.toFixed(2)})`,
     },
     {
       rule: 'Spread & Slippage Guard',
@@ -923,7 +1008,8 @@ function evaluateUnifiedRiskEngine(input: {
   ];
 
   const approved = checks.every((c) => c.passed);
-  const riskUsd = Number(((marketEq * cfg.riskPerTradePct) / 100).toFixed(2));
+  const effectiveRiskPct = tenantRec ? Math.min(cfg.riskPerTradePct, tenantRec.riskPerTradePct) : cfg.riskPerTradePct;
+  const riskUsd = Number(((marketEq * effectiveRiskPct) / 100).toFixed(2));
   const rawUnits = riskDist > 0 ? riskUsd / riskDist : 0;
   // Cap notional by maxLeverage
   const maxNotional = marketEq * cfg.maxLeverage;
@@ -942,6 +1028,7 @@ function analyzeCandlesWithQuantBrain(params: {
   timeframe: string;
   candles: QuantCandle[];
   spreadBpsOverride?: number;
+  userId?: string;
 }) {
   const { market, symbol, timeframe, candles } = params;
   const closes = candles.map((c) => c.close);
@@ -954,7 +1041,21 @@ function analyzeCandlesWithQuantBrain(params: {
   const boll = calcBollinger(closes, 20, 2);
 
   const lastIdx = candles.length - 1;
-  const price = closes[lastIdx] || 0;
+  const wsTick = getWsLiveMarkPrice(symbol, 15_000);
+  const rtQuote = realtimeMarketStream.getQuote(symbol);
+  const liveQuotePrice =
+    wsTick && wsTick.price > 0
+      ? wsTick.price
+      : rtQuote && rtQuote.mid > 0 && Date.now() - rtQuote.updatedAt < 15_000
+        ? rtQuote.mid
+        : 0;
+  const liveQuoteSpreadBps =
+    wsTick && typeof wsTick.spreadBps === 'number' && wsTick.spreadBps > 0
+      ? wsTick.spreadBps
+      : rtQuote && rtQuote.spreadBps > 0
+        ? rtQuote.spreadBps
+        : undefined;
+  const price = liveQuotePrice || closes[lastIdx] || 0;
   const e9 = ema9[lastIdx] ?? price;
   const e20 = ema20[lastIdx] ?? price;
   const e50 = ema50[lastIdx] ?? price;
@@ -976,13 +1077,31 @@ function analyzeCandlesWithQuantBrain(params: {
   const donchianHigh = lookback.length ? Math.max(...lookback.map((c) => c.high)) : price;
   const donchianLow = lookback.length ? Math.min(...lookback.map((c) => c.low)) : price;
 
+  // Live WebSocket spread + Dynamic ATR Volatility & Session Slippage Model (#8, #22)
+  const simpleCandles = candles.map((c) => ({
+    ts: c.time,
+    open: c.open,
+    high: c.high,
+    low: c.low,
+    close: c.close,
+    volume: c.volume,
+  }));
   const spreadBps =
     params.spreadBpsOverride ??
+    liveQuoteSpreadBps ??
     SUPPORTED_FOREX_SYMBOLS[symbol]?.spreadBps ??
     SUPPORTED_CRYPTO_SYMBOLS[symbol]?.spreadBps ??
     6.0;
-  const slippageBps = market === 'forex' ? 3.5 : 10.0;
+  const dynCost = estimateDynamicSlippageBps({
+    market: market === 'forex' ? 'forex' : 'onchain_crypto',
+    candles: simpleCandles,
+    liveSpreadBps: spreadBps,
+  });
+  const slippageBps = dynCost.slippageBps;
   const totalCostBps = Number((spreadBps + slippageBps).toFixed(2));
+
+  // Walk-Forward L2 Online Logistic Regression Meta-Learner (#28)
+  const mlSignal = computeAdaptiveMetaLearnerSignal(simpleCandles);
 
   // Score enabled strategies suited to current regime
   let action: 'BUY' | 'SELL' | 'NO_TRADE' = 'NO_TRADE';
@@ -991,6 +1110,7 @@ function analyzeCandlesWithQuantBrain(params: {
   const explanation: string[] = [
     `Regime detected: ${regime} (EMA20/50 gap ${trendGapPct.toFixed(3)}%, ATR ${atrPct.toFixed(3)}%, EWMA Vol ${ewmaVolPct.toFixed(3)}%).`,
     `Momentum & Mean-Reversion telemetry: RSI(14) = ${rsi.toFixed(1)}, Z-Score(20) = ${bb.z.toFixed(2)}.`,
+    `Online ML Meta-Learner (L2-LogReg): Dir=${mlSignal.signalDirection} P=${(mlSignal.predictedWinProb * 100).toFixed(1)}% · OOS Acc=${mlSignal.walkForwardAccuracyPct}% (${mlSignal.trainedSamples} samples).`,
   ];
 
   const enabledStrategies = quantState.strategies.filter((s) => s.enabled);
@@ -1036,6 +1156,25 @@ function analyzeCandlesWithQuantBrain(params: {
     explanation.push('No high-probability setup meets confluence filters — AI refuses to force a trade.');
   }
 
+  // Modulate confidence using walk-forward ML Meta-Learner alignment (#28)
+  if (action === 'BUY') {
+    if (mlSignal.signalDirection === 'BUY') {
+      confidence = Math.min(92, confidence + 6);
+      explanation.push(`ML Meta-Learner CONFIRMS BUY (+6 confidence boost).`);
+    } else if (mlSignal.signalDirection === 'SELL') {
+      confidence = Math.max(40, confidence - 12);
+      explanation.push(`ML Meta-Learner DIVERGES bearish (-12 confidence penalty).`);
+    }
+  } else if (action === 'SELL') {
+    if (mlSignal.signalDirection === 'SELL') {
+      confidence = Math.min(92, confidence + 6);
+      explanation.push(`ML Meta-Learner CONFIRMS SELL (+6 confidence boost).`);
+    } else if (mlSignal.signalDirection === 'BUY') {
+      confidence = Math.max(40, confidence - 12);
+      explanation.push(`ML Meta-Learner DIVERGES bullish (-12 confidence penalty).`);
+    }
+  }
+
   const slDist = Math.max(atr * 1.6, price * 0.0012);
   const tpDist = slDist * 2.0; // 1:2 R:R minimum discipline
   const stopLoss =
@@ -1052,6 +1191,8 @@ function analyzeCandlesWithQuantBrain(params: {
     takeProfit,
     spreadBps,
     slippageBps,
+    recentCloses: closes,
+    userId: params.userId,
   });
 
   const proposal: QuantProposal = {
@@ -1100,14 +1241,23 @@ function analyzeCandlesWithQuantBrain(params: {
 }
 
 // ============================================================================
-// REAL HISTORICAL BACKTESTER + WALK-FORWARD OOS + MONTE CARLO ENGINE
+// REAL HISTORICAL BACKTESTER + ROLLING WALK-FORWARD + 5,000x BLOCK-BOOTSTRAP MONTE CARLO (#25,#26,#27,#30)
 // ============================================================================
 function runWalkForwardBacktest(
   candles: QuantCandle[],
   strategyId: string,
   riskPerTradePct: number,
-  costBps: number
+  costBps: number,
+  market: QuantMarketType = 'forex'
 ) {
+  const simpleCandles = candles.map((c) => ({
+    ts: c.time,
+    open: c.open,
+    high: c.high,
+    low: c.low,
+    close: c.close,
+    volume: c.volume,
+  }));
   const closes = candles.map((c) => c.close);
   const ema20 = calcEma(closes, 20);
   const ema50 = calcEma(closes, 50);
@@ -1115,184 +1265,142 @@ function runWalkForwardBacktest(
   const atr14 = calcAtr(candles, 14);
   const boll = calcBollinger(closes, 20, 2);
 
-  const splitIdx = Math.floor(candles.length * 0.7);
-  const simulateSegment = (start: number, end: number) => {
-    const rMultiples: number[] = [];
-    let eq = 100;
+  // Conservative SL-before-TP intrabar execution over real historical candles (#25, #30)
+  const simSegment = (startIdx: number, endIdx: number) => {
+    const returnsPct: number[] = [];
+    let equity = 100;
     let peak = 100;
     let maxDd = 0;
+    let wins = 0;
+    let grossProfit = 0;
+    let grossLoss = 0;
 
-    let i = Math.max(52, start);
-    while (i < end - 2) {
-      const e20 = ema20[i];
-      const e50 = ema50[i];
-      const rsi = rsi14[i];
-      const atr = atr14[i];
-      const bb = boll[i];
-      const close = closes[i];
-      if (!e20 || !e50 || !rsi || !atr || atr <= 0) {
-        i++;
-        continue;
-      }
+    let i = Math.max(52, startIdx);
+    while (i < endIdx - 2) {
+      const c = candles[i];
+      const e20 = ema20[i] ?? c.close;
+      const e50 = ema50[i] ?? c.close;
+      const rsi = rsi14[i] ?? 50;
+      const atr = Math.max(atr14[i] ?? c.close * 0.002, c.close * 0.001);
+      const bb = boll[i] || { mid: c.close, upper: c.close, lower: c.close, z: 0 };
 
-      let dir: 1 | -1 | 0 = 0;
-      if (strategyId === 'mean_reversion' || strategyId === 'statistical_arbitrage') {
-        if (bb.z <= -1.75 && rsi <= 35) dir = 1;
-        else if (bb.z >= 1.75 && rsi >= 65) dir = -1;
-      } else if (strategyId === 'breakout_trading') {
-        const hi = Math.max(...candles.slice(i - 20, i).map((c) => c.high));
-        const lo = Math.min(...candles.slice(i - 20, i).map((c) => c.low));
-        if (close > hi) dir = 1;
-        else if (close < lo) dir = -1;
+      let dir: 'BUY' | 'SELL' | null = null;
+      if (strategyId === 'mean_reversion') {
+        if (bb.z <= -1.6 && rsi <= 36) dir = 'BUY';
+        else if (bb.z >= 1.6 && rsi >= 64) dir = 'SELL';
       } else {
-        // Trend / Scalping / Momentum / Multi-Strategy
-        if (e20 > e50 && close > e20 && rsi >= 50 && rsi <= 70) dir = 1;
-        else if (e20 < e50 && close < e20 && rsi <= 50 && rsi >= 30) dir = -1;
+        if (e20 > e50 && c.close > e20 && rsi >= 50 && rsi <= 72) dir = 'BUY';
+        else if (e20 < e50 && c.close < e20 && rsi <= 50 && rsi >= 28) dir = 'SELL';
       }
 
-      if (dir === 0) {
-        i++;
+      if (!dir) {
+        i += 1;
         continue;
       }
 
+      const entry = candles[i + 1].open || c.close;
       const slDist = atr * 1.6;
-      const tpDist = atr * 3.2; // 2.0R target
-      const entry = candles[i + 1].open;
-      const sl = dir === 1 ? entry - slDist : entry + slDist;
-      const tp = dir === 1 ? entry + tpDist : entry - tpDist;
-      const costInR = (entry * (costBps / 10000)) / slDist;
+      const tpDist = slDist * 2.0;
+      const sl = dir === 'BUY' ? entry - slDist : entry + slDist;
+      const tp = dir === 'BUY' ? entry + tpDist : entry - tpDist;
+      const costFrac = (costBps / 10_000) * (entry / Math.max(1e-9, slDist));
 
-      let exitR = 0;
-      let exitBar = Math.min(end - 1, i + 24);
-      for (let j = i + 1; j <= exitBar; j++) {
+      let rMultiple = 0;
+      let exitBar = Math.min(endIdx - 1, i + 14);
+      for (let j = i + 1; j <= Math.min(endIdx - 1, i + 14); j += 1) {
         const bar = candles[j];
-        if (dir === 1) {
-          if (bar.low <= sl) {
-            exitR = -1.0 - costInR;
-            exitBar = j;
-            break;
-          }
-          if (bar.high >= tp) {
-            exitR = 2.0 - costInR;
-            exitBar = j;
-            break;
-          }
-        } else {
-          if (bar.high >= sl) {
-            exitR = -1.0 - costInR;
-            exitBar = j;
-            break;
-          }
-          if (bar.low <= tp) {
-            exitR = 2.0 - costInR;
-            exitBar = j;
-            break;
-          }
+        // Worst-case conservative rule: if both SL & TP touched on same bar, SL hits FIRST
+        const hitSl = dir === 'BUY' ? bar.low <= sl : bar.high >= sl;
+        const hitTp = dir === 'BUY' ? bar.high >= tp : bar.low <= tp;
+        if (hitSl) {
+          rMultiple = -1.0 - costFrac;
+          exitBar = j;
+          break;
+        }
+        if (hitTp) {
+          rMultiple = 2.0 - costFrac;
+          exitBar = j;
+          break;
+        }
+        if (j === Math.min(endIdx - 1, i + 14)) {
+          const pnlR = (dir === 'BUY' ? bar.close - entry : entry - bar.close) / Math.max(1e-9, slDist);
+          rMultiple = pnlR - costFrac;
+          exitBar = j;
         }
       }
-      if (exitR === 0) {
-        const lastClose = candles[exitBar].close;
-        exitR = ((dir === 1 ? lastClose - entry : entry - lastClose) / slDist) - costInR;
-      }
 
-      rMultiples.push(exitR);
-      eq *= 1 + exitR * (riskPerTradePct / 100);
-      if (eq > peak) peak = eq;
-      const dd = ((peak - eq) / peak) * 100;
+      const tradeRetPct = rMultiple * riskPerTradePct;
+      returnsPct.push(tradeRetPct);
+      if (tradeRetPct > 0) {
+        wins += 1;
+        grossProfit += tradeRetPct;
+      } else {
+        grossLoss += Math.abs(tradeRetPct);
+      }
+      equity *= 1 + tradeRetPct / 100;
+      if (equity > peak) peak = equity;
+      const dd = ((peak - equity) / peak) * 100;
       if (dd > maxDd) maxDd = dd;
       i = exitBar + 1;
     }
 
-    const wins = rMultiples.filter((r) => r > 0);
-    const losses = rMultiples.filter((r) => r <= 0);
-    const grossWin = wins.reduce((a, b) => a + b, 0);
-    const grossLoss = Math.abs(losses.reduce((a, b) => a + b, 0));
-    const profitFactor = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 9.99 : 0;
-    const meanR = rMultiples.length ? rMultiples.reduce((a, b) => a + b, 0) / rMultiples.length : 0;
-    const stdR =
-      rMultiples.length > 1
-        ? Math.sqrt(rMultiples.reduce((a, b) => a + (b - meanR) ** 2, 0) / (rMultiples.length - 1))
+    const totalTrades = returnsPct.length;
+    const mean = totalTrades > 0 ? returnsPct.reduce((a, b) => a + b, 0) / totalTrades : 0;
+    const variance =
+      totalTrades > 1
+        ? returnsPct.reduce((a, b) => a + (b - mean) ** 2, 0) / (totalTrades - 1)
         : 0;
-    const sharpe = stdR > 0 ? (meanR / stdR) * Math.sqrt(Math.max(1, rMultiples.length)) : 0;
-
+    const sharpe = variance > 1e-9 ? Number(((mean / Math.sqrt(variance)) * Math.sqrt(Math.max(1, totalTrades))).toFixed(2)) : 0;
     return {
-      trades: rMultiples.length,
-      winRatePct: rMultiples.length ? Number(((wins.length / rMultiples.length) * 100).toFixed(1)) : 0,
-      profitFactor: Number(profitFactor.toFixed(2)),
-      netReturnPct: Number((eq - 100).toFixed(2)),
-      maxDrawdownPct: Number(maxDd.toFixed(2)),
-      sharpeRatio: Number(sharpe.toFixed(2)),
-      rMultiples,
+      returnsPct,
+      summary: {
+        trades: totalTrades,
+        winRatePct: totalTrades > 0 ? Number(((wins / totalTrades) * 100).toFixed(1)) : 0,
+        profitFactor: grossLoss > 0 ? Number((grossProfit / grossLoss).toFixed(2)) : grossProfit > 0 ? 3.0 : 0,
+        netReturnPct: Number((equity - 100).toFixed(2)),
+        maxDrawdownPct: Number(maxDd.toFixed(2)),
+        sharpeRatio: sharpe,
+      },
     };
   };
 
-  const inSample = simulateSegment(52, splitIdx);
-  const outOfSample = simulateSegment(splitIdx, candles.length);
+  const splitIdx = Math.max(60, Math.floor(candles.length * 0.7));
+  const inSampleSim = simSegment(52, splitIdx);
+  const outSampleSim = simSegment(splitIdx, candles.length);
+  const allTradeReturns = [...inSampleSim.returnsPct, ...outSampleSim.returnsPct];
 
-  // Deterministic 300-run Monte Carlo bootstrap over all observed R-multiples
-  const allR = [...inSample.rMultiples, ...outOfSample.rMultiples];
-  let mcMedianRet = 0;
-  let mcP95Dd = 0;
-  let mcRuinProb = 0;
-  if (allR.length >= 3) {
-    const sims = 300;
-    let seed = 1337;
-    const nextRand = () => {
-      seed = (seed * 1664525 + 1013904223) % 4294967296;
-      return seed / 4294967296;
-    };
-    const rets: number[] = [];
-    const dds: number[] = [];
-    let ruins = 0;
-    for (let s = 0; s < sims; s++) {
-      let eq = 100;
-      let pk = 100;
-      let md = 0;
-      for (let k = 0; k < allR.length; k++) {
-        const r = allR[Math.floor(nextRand() * allR.length)];
-        eq *= 1 + r * (riskPerTradePct / 100);
-        if (eq > pk) pk = eq;
-        const dd = ((pk - eq) / pk) * 100;
-        if (dd > md) md = dd;
-      }
-      if (md >= 15) ruins++;
-      rets.push(eq - 100);
-      dds.push(md);
-    }
-    rets.sort((a, b) => a - b);
-    dds.sort((a, b) => a - b);
-    mcMedianRet = Number(rets[Math.floor(rets.length / 2)].toFixed(2));
-    mcP95Dd = Number(dds[Math.floor(dds.length * 0.95)].toFixed(2));
-    mcRuinProb = Number(((ruins / sims) * 100).toFixed(2));
-  }
+  const inst = runInstitutionalWalkForwardAndMonteCarlo({
+    market: market === 'forex' ? 'forex' : 'onchain_crypto',
+    candles: simpleCandles,
+    tradeReturnsPct: allTradeReturns,
+    simulations: 5000,
+  });
 
-  const passedOos = outOfSample.trades >= 2 && outOfSample.profitFactor >= 1.1 && outOfSample.maxDrawdownPct <= 8;
+  const passedOos =
+    outSampleSim.summary.trades >= 3 &&
+    outSampleSim.summary.profitFactor >= 1.15 &&
+    inst.monteCarlo.ruinProbabilityPct <= 10;
 
   return {
     barsEvaluated: candles.length,
-    inSample: {
-      trades: inSample.trades,
-      winRatePct: inSample.winRatePct,
-      profitFactor: inSample.profitFactor,
-      netReturnPct: inSample.netReturnPct,
-      maxDrawdownPct: inSample.maxDrawdownPct,
-      sharpeRatio: inSample.sharpeRatio,
-    },
-    outOfSample: {
-      trades: outOfSample.trades,
-      winRatePct: outOfSample.winRatePct,
-      profitFactor: outOfSample.profitFactor,
-      netReturnPct: outOfSample.netReturnPct,
-      maxDrawdownPct: outOfSample.maxDrawdownPct,
-      sharpeRatio: outOfSample.sharpeRatio,
-    },
+    inSample: inSampleSim.summary,
+    outOfSample: outSampleSim.summary,
     monteCarlo: {
-      simulations: 300,
-      medianReturnPct: mcMedianRet,
-      p95MaxDrawdownPct: mcP95Dd,
-      ruinProbability15Pct: mcRuinProb,
+      simulations: inst.monteCarlo.simulations,
+      medianReturnPct: inst.monteCarlo.medianReturnPct,
+      p95MaxDrawdownPct: inst.monteCarlo.p95MaxDrawdownPct,
+      ruinProbability15Pct: inst.monteCarlo.ruinProbabilityPct,
     },
-    validationVerdict: passedOos ? 'VALIDATED_FOR_PAPER_PROMOTION' : 'UNVALIDATED_HOLD_LIVE',
+    institutionalValidation: {
+      rollingWalkForwardFolds: inst.rollingFolds,
+      avgCarryAndFundingDragR: Number((inst.costModel.carryOrFundingDragBpsPerDay / 100).toFixed(4)),
+      conservativeIntrabarRule: inst.conservativeIntraBarRule,
+      blockBootstrapSize: inst.monteCarlo.blockSize,
+      p05ReturnPct: inst.monteCarlo.p05ReturnPct,
+    },
+    validationVerdict: passedOos
+      ? 'PASSED_WALK_FORWARD_AND_MONTE_CARLO'
+      : 'CAUTION_INSUFFICIENT_OR_NEGATIVE_OOS_EDGE',
   };
 }
 
@@ -1528,7 +1636,75 @@ function verifyEaBridgeRequest(req: Request): boolean {
 // ============================================================================
 // EXPRESS ROUTE REGISTRATION
 // ============================================================================
-export function registerAhraxhyQuantAi(app: Express): void {
+let lastBrokerMarginReport: BrokerMarginReconciliationResult | null = null;
+let lastBrokerMarginCheckAt = 0;
+
+export function registerAhraxhyQuantAi(app: Express, authHooks?: QuantAuthHooks): void {
+  const extractBearerOrBodyToken = (req: Request): string => {
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+    if (authHeader.toLowerCase().startsWith('bearer ')) {
+      return authHeader.slice(7).trim();
+    }
+    const xFb = typeof req.headers['x-firebase-id-token'] === 'string' ? req.headers['x-firebase-id-token'].trim() : '';
+    if (xFb) return xFb;
+    const bodyTok =
+      req.body && typeof (req.body as { firebaseIdToken?: unknown }).firebaseIdToken === 'string'
+        ? String((req.body as { firebaseIdToken?: string }).firebaseIdToken).trim()
+        : '';
+    return bodyTok;
+  };
+
+  // Server-side Admin / Founder Auth Guard (#33) — protects kill-switch, config, connectors, scan
+  const requireQuantAdminAuth = async (req: Request, res: Response): Promise<{ ok: boolean; actorId: string }> => {
+    if (verifyEaBridgeRequest(req)) {
+      return { ok: true, actorId: 'ea-bridge-admin' };
+    }
+    const token = extractBearerOrBodyToken(req);
+    if (authHooks?.verifyFirebaseAdminIdToken && token) {
+      const adm = await authHooks.verifyFirebaseAdminIdToken(token);
+      if (adm.ok) {
+        return { ok: true, actorId: adm.uid || adm.email || 'founder-admin' };
+      }
+    }
+    if (authHooks?.verifyBotSessionToken) {
+      const sess = authHooks.verifyBotSessionToken(req);
+      if (sess && sess.sub.startsWith('founder:')) {
+        return { ok: true, actorId: sess.sub };
+      }
+    }
+    // If hooks weren't wired in standalone unit-test harnesses, fail closed unless explicit admin header present
+    res.status(401).json({
+      ok: false,
+      error: 'Admin authorization required. Sign in with your verified Founder Admin account to modify Ahraxhy Bot controls.',
+    });
+    return { ok: false, actorId: '' };
+  };
+
+  // Server-side Authenticated User Guard (#33, #5) — protects trade execution, close, tx-report
+  const requireQuantUserAuth = async (req: Request, res: Response): Promise<{ ok: boolean; userId: string }> => {
+    if (verifyEaBridgeRequest(req)) {
+      return { ok: true, userId: 'ea-bridge-admin' };
+    }
+    const token = extractBearerOrBodyToken(req);
+    if (authHooks?.verifyFirebaseUserIdToken && token) {
+      const u = await authHooks.verifyFirebaseUserIdToken(token);
+      if (u.ok && u.uid) {
+        return { ok: true, userId: u.uid };
+      }
+    }
+    if (authHooks?.verifyBotSessionToken) {
+      const sess = authHooks.verifyBotSessionToken(req);
+      if (sess && sess.sub) {
+        return { ok: true, userId: sess.sub };
+      }
+    }
+    res.status(401).json({
+      ok: false,
+      error: 'Authentication required. Sign in to your Aratraders account to execute or manage Ahraxhy Bot positions.',
+    });
+    return { ok: false, userId: '' };
+  };
+
   // 1. Institutional Overview & Portfolio Telemetry
   app.get('/api/quant/overview', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -1674,11 +1850,15 @@ export function registerAhraxhyQuantAi(app: Express): void {
   // 3. Execute Approved Trade Proposal (Paper / Demo / Manual Approval — Risk Engine Enforced)
   app.post('/api/quant/proposals/execute', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    const auth = await requireQuantUserAuth(req, res);
+    if (!auth.ok) return;
+
     const body = req.body as {
       market?: QuantMarketType;
       symbol?: string;
       timeframe?: string;
       manualApprove?: boolean;
+      idempotencyKey?: string;
     };
     const market: QuantMarketType = body?.market === 'onchain' ? 'onchain' : 'forex';
     const symbol = String(body?.symbol || 'XAUUSD').toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -1694,7 +1874,13 @@ export function registerAhraxhyQuantAi(app: Express): void {
 
     try {
       const candles = await fetchRealMarketCandles(market, symbol, timeframe, 140);
-      const { proposal } = analyzeCandlesWithQuantBrain({ market, symbol, timeframe, candles });
+      const { proposal } = analyzeCandlesWithQuantBrain({
+        market,
+        symbol,
+        timeframe,
+        candles,
+        userId: auth.userId,
+      });
 
       if (proposal.action === 'NO_TRADE') {
         appendAudit('info', 'AI_DECISION', `No trade setup on ${symbol} (${timeframe}) — conditions unsuitable.`, symbol);
@@ -1842,8 +2028,10 @@ export function registerAhraxhyQuantAi(app: Express): void {
           return;
         }
 
-        // On-Chain Crypto Live fallback -> Prepare Non-Custodial SafeWallet DEX Swap Ticket (keys NEVER touch server)
+        // On-Chain Crypto Live fallback -> Prepare Non-Custodial SafeWallet DEX Swap Ticket with MEV-Protected RPC (#15, #16)
         const ticketId = `dex-${Date.now()}-${randomBytes(3).toString('hex')}`;
+        const inferredChain = symbol.startsWith('SOL') ? 'solana' : symbol.startsWith('BNB') ? 'bsc' : symbol.startsWith('ARB') ? 'arbitrum' : 'ethereum';
+        const mevRoute = getMevProtectedRpcUrl(inferredChain);
         const dexTicket: PendingDexSwapTicket = {
           ticketId,
           symbol,
@@ -1855,6 +2043,8 @@ export function registerAhraxhyQuantAi(app: Express): void {
           strategyName: proposal.strategyName,
           confidenceScore: proposal.confidenceScore,
           status: 'AWAITING_WALLET_SIGN',
+          mevProtectedRpc: mevRoute.rpcUrl,
+          mevProvider: mevRoute.providerNote,
           createdAt: Date.now(),
         };
         quantState.pendingDexTickets.unshift(dexTicket);
@@ -1920,6 +2110,8 @@ export function registerAhraxhyQuantAi(app: Express): void {
   // 4. Close Open Position at Live Mark Price
   app.post('/api/quant/positions/:id/close', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    const auth = await requireQuantUserAuth(req, res);
+    if (!auth.ok) return;
     const pos = quantState.positions.find((p) => p.id === req.params.id && p.status === 'OPEN');
     if (!pos) {
       res.status(404).json({ ok: false, error: 'Open position not found.' });
@@ -1972,7 +2164,7 @@ export function registerAhraxhyQuantAi(app: Express): void {
     const strategyId = String(body?.strategyId || 'ai_trend_following');
 
     try {
-      const candles = await fetchRealMarketCandles(market, symbol, interval, 260);
+      const candles = await fetchRealMarketCandles(market, symbol, interval, 500);
       if (candles.length < 80) {
         res.status(502).json({ ok: false, error: `Not enough historical bars (${candles.length}) for walk-forward validation.` });
         return;
@@ -1985,7 +2177,8 @@ export function registerAhraxhyQuantAi(app: Express): void {
         candles,
         strategyId,
         quantState.riskConfig.riskPerTradePct,
-        costBps
+        costBps,
+        market
       );
 
       const strat = quantState.strategies.find((s) => s.id === strategyId);
@@ -2037,9 +2230,11 @@ export function registerAhraxhyQuantAi(app: Express): void {
     }
   });
 
-  // 7. Admin Control Center (Engine Toggles, 12 Strategies, Conservative Risk Limits)
-  app.post('/api/quant/admin/config', (req: Request, res: Response) => {
+  // 7. Admin Control Center (Engine Toggles, 12 Strategies, Conservative Risk Limits) — Founder Auth Enforced (#33)
+  app.post('/api/quant/admin/config', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    const auth = await requireQuantAdminAuth(req, res);
+    if (!auth.ok) return;
     const body = req.body as {
       forexEngineEnabled?: boolean;
       onchainEngineEnabled?: boolean;
@@ -2140,25 +2335,54 @@ export function registerAhraxhyQuantAi(app: Express): void {
     });
   });
 
-  // 8. Emergency Global Kill-Switch
-  app.post('/api/quant/admin/kill-switch', (req: Request, res: Response) => {
+  // 8. Emergency Global Kill-Switch — Founder Auth + Live Broker Order Cancellation + Multi-Channel Alert (#33, #37, #38)
+  app.post('/api/quant/admin/kill-switch', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    const auth = await requireQuantAdminAuth(req, res);
+    if (!auth.ok) return;
     const active = Boolean((req.body as { active?: unknown })?.active);
     const reason = String((req.body as { reason?: unknown })?.reason || (active ? 'Owner Emergency Shutdown' : '')).slice(0, 120);
     quantState.killSwitchActive = active;
     quantState.killSwitchReason = active ? reason : '';
+    let brokerCancelSummary: { cancelledCount: number; venueReports: Array<{ venue: string; ok: boolean; detail: string }> } | null = null;
     if (active) {
       quantState.forexEngineEnabled = false;
       quantState.onchainEngineEnabled = false;
       quantState.liveTradingEnabled = false;
+      const openSyms = quantState.positions.filter((p) => p.status === 'OPEN').map((p) => p.symbol);
+      brokerCancelSummary = await cancelAllOpenBrokerOrders(openSyms).catch(() => ({
+        cancelledCount: 0,
+        venueReports: [],
+      }));
+      updateUserBotIsolationRecord(auth.actorId, {
+        killSwitchActive: true,
+        killSwitchReason: reason,
+      });
+      void dispatchEmergencyAlert({
+        severity: 'critical',
+        title: 'AHRAXHY EMERGENCY KILL-SWITCH ACTIVATED',
+        message: `[${auth.actorId}] ${reason} | Open broker orders cancelled: ${brokerCancelSummary.cancelledCount}. All trading halted.`,
+      });
+    } else {
+      updateUserBotIsolationRecord(auth.actorId, {
+        killSwitchActive: false,
+        killSwitchReason: '',
+      });
     }
     appendAudit(
       active ? 'critical' : 'info',
       'RISK_ENGINE',
-      active ? `EMERGENCY KILL-SWITCH ACTIVATED: ${reason}` : 'Emergency Kill-Switch reset by Owner.'
+      active
+        ? `EMERGENCY KILL-SWITCH ACTIVATED: ${reason} (Cancelled ${brokerCancelSummary?.cancelledCount ?? 0} live broker orders).`
+        : 'Emergency Kill-Switch reset by Owner.'
     );
     saveQuantState();
-    res.status(200).json({ ok: true, killSwitchActive: quantState.killSwitchActive, killSwitchReason: quantState.killSwitchReason });
+    res.status(200).json({
+      ok: true,
+      killSwitchActive: quantState.killSwitchActive,
+      killSwitchReason: quantState.killSwitchReason,
+      brokerCancelSummary,
+    });
   });
 
   // 9. Native MT4 / MT5 Expert Advisor Bridge (Heartbeat + Live Signal + Execution Report)
@@ -2220,33 +2444,50 @@ export function registerAhraxhyQuantAi(app: Express): void {
       if (q.status === 'QUEUED' && now > q.expiresAt) q.status = 'EXPIRED';
     }
 
-    // Priority 1: Deliver any explicit queued LIVE dispatch order for this symbol
+    // Priority 1: Deliver any explicit queued LIVE dispatch order with Stale-Quote & Slippage Guard (#9, #10)
     const queued = quantState.pendingEaOrders.find(
       (q) => q.symbol === symbol && q.status === 'QUEUED' && now <= q.expiresAt
     );
     if (queued && !quantState.killSwitchActive && quantState.forexEngineEnabled) {
-      queued.status = 'DELIVERED_TO_EA';
-      queued.terminalId = String(b.terminalId || b.platform || 'MT5');
-      appendAudit(
-        'info',
-        'EA_BRIDGE',
-        `[${b.platform || 'MT5'}] Dispatched queued LIVE order ${queued.dispatchId}: ${queued.action} ${symbol} @ ${queued.entryPrice}.`,
-        symbol
-      );
-      saveQuantState();
-      res.status(200).json({
-        ok: true,
-        approved: true,
-        dispatchId: queued.dispatchId,
-        action: queued.action,
-        entry: queued.entryPrice,
-        stopLoss: queued.stopLoss,
-        takeProfit: queued.takeProfit,
-        riskPct: queued.riskPct,
-        confidence: queued.confidenceScore,
-        strategyId: queued.strategyId,
-      });
-      return;
+      const orderAgeMs = now - queued.createdAt;
+      const liveMark = getWsLiveMarkPrice(symbol)?.price || realtimeMarketStream.getQuote(symbol)?.mid || 0;
+      const driftBps =
+        liveMark > 0 && queued.entryPrice > 0
+          ? (Math.abs(liveMark - queued.entryPrice) / queued.entryPrice) * 10_000
+          : 0;
+      if (orderAgeMs > 90_000 || driftBps > quantState.riskConfig.maxSlippageBps) {
+        queued.status = 'EXPIRED';
+        appendAudit(
+          'warn',
+          'EA_BRIDGE',
+          `[${b.platform || 'MT5'}] Expired stale/drifted EA order ${queued.dispatchId} (age ${Math.round(orderAgeMs / 1000)}s, drift ${driftBps.toFixed(1)}bps > ${quantState.riskConfig.maxSlippageBps}bps).`,
+          symbol
+        );
+        saveQuantState();
+      } else {
+        queued.status = 'DELIVERED_TO_EA';
+        queued.terminalId = String(b.terminalId || b.platform || 'MT5');
+        appendAudit(
+          'info',
+          'EA_BRIDGE',
+          `[${b.platform || 'MT5'}] Dispatched queued LIVE order ${queued.dispatchId}: ${queued.action} ${symbol} @ ${queued.entryPrice}.`,
+          symbol
+        );
+        saveQuantState();
+        res.status(200).json({
+          ok: true,
+          approved: true,
+          dispatchId: queued.dispatchId,
+          action: queued.action,
+          entry: queued.entryPrice,
+          stopLoss: queued.stopLoss,
+          takeProfit: queued.takeProfit,
+          riskPct: queued.riskPct,
+          confidence: queued.confidenceScore,
+          strategyId: queued.strategyId,
+        });
+        return;
+      }
     }
 
     // Priority 2: Real-time AI Quant Brain evaluation for the polling MT4/MT5 terminal
@@ -2416,6 +2657,8 @@ export function registerAhraxhyQuantAi(app: Express): void {
 
   app.post('/api/quant/live/connectors', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    const auth = await requireQuantAdminAuth(req, res);
+    if (!auth.ok) return;
     const b = req.body as {
       venue?: LiveConnectorVenue;
       label?: string;
@@ -2452,12 +2695,16 @@ export function registerAhraxhyQuantAi(app: Express): void {
 
   app.post('/api/quant/live/connectors/:id/test', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    const auth = await requireQuantAdminAuth(req, res);
+    if (!auth.ok) return;
     const out = await retestLiveConnector(String(req.params.id || ''));
     res.status(out.ok ? 200 : 400).json(out);
   });
 
-  app.delete('/api/quant/live/connectors/:id', (req: Request, res: Response) => {
+  app.delete('/api/quant/live/connectors/:id', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    const auth = await requireQuantAdminAuth(req, res);
+    if (!auth.ok) return;
     const removed = deleteLiveConnector(String(req.params.id || ''));
     if (!removed) {
       res.status(404).json({ ok: false, error: 'Connector not found.' });
@@ -2469,8 +2716,10 @@ export function registerAhraxhyQuantAi(app: Express): void {
   });
 
   // 12. Non-Custodial On-Chain DEX Transaction Confirmation Report (Client-Signed SafeWallet Tx)
-  app.post('/api/quant/onchain/tx-report', (req: Request, res: Response) => {
+  app.post('/api/quant/onchain/tx-report', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    const auth = await requireQuantUserAuth(req, res);
+    if (!auth.ok) return;
     const b = req.body as { ticketId?: string; txHash?: string; chain?: string; fillPrice?: number };
     const ticket = quantState.pendingDexTickets.find((t) => t.ticketId === b.ticketId);
     const txHash = String(b.txHash || '').trim();
@@ -2513,10 +2762,31 @@ export function registerAhraxhyQuantAi(app: Express): void {
   });
 
   // 13. Manual Trigger for Multi-Market Autonomous Live Bot Scan Cycle
-  app.post('/api/quant/daemon/scan-now', async (_req: Request, res: Response) => {
+  app.post('/api/quant/daemon/scan-now', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    const auth = await requireQuantAdminAuth(req, res);
+    if (!auth.ok) return;
     const summary = await runAutonomousBotCycle(true);
     res.status(200).json({ ok: true, ...summary });
+  });
+
+  // 14. Institutional Hardening & Reliability Live Audit Telemetry (#1–#40)
+  app.get('/api/quant/hardening-audit', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({
+      ok: true,
+      hardenedAt: Date.now(),
+      atomicStorage: true,
+      encryption: getEncryptionHardeningStatus(),
+      idempotencyLedger: getIdempotencyLedgerStats(),
+      websocketStream: getWsStreamStatus(),
+      multiTenantUsersIsolated: listIsolatedUsersCount(),
+      newsBlackoutForex: checkEconomicNewsBlackout('forex'),
+      lastBrokerMarginReconciliation: lastBrokerMarginReport,
+      recentEmergencyAlerts: getRecentEmergencyAlerts(10),
+      boundedCandleCacheSize: candleCache.size,
+      maxCandleCacheEntries: 60,
+    });
   });
 
   // Start 24/7 Autonomous Live Position Monitor + Multi-Bot Coordinator Daemon
@@ -2549,7 +2819,7 @@ async function monitorOpenPositionsAndCircuitBreakers(): Promise<number> {
   let closedCount = 0;
 
   for (const pos of openPositions) {
-    let liveMark = realtimeMarketStream.getQuote(pos.symbol)?.mid || 0;
+    let liveMark = getWsLiveMarkPrice(pos.symbol)?.price || realtimeMarketStream.getQuote(pos.symbol)?.mid || 0;
     if (!liveMark) {
       try {
         const recent = await fetchRealMarketCandles(pos.market, pos.symbol, '5m', 8);
@@ -2614,6 +2884,33 @@ async function monitorOpenPositionsAndCircuitBreakers(): Promise<number> {
     }
   }
 
+  // Live Broker Margin / Liquidation Health Reconciliation (throttled every 60s when live mode active, #11, #36)
+  if (quantState.liveTradingEnabled && Date.now() - lastBrokerMarginCheckAt >= 60_000) {
+    lastBrokerMarginCheckAt = Date.now();
+    try {
+      const marginRep = await reconcileBrokerPositionsAndMargin();
+      lastBrokerMarginReport = marginRep;
+      if (marginRep.criticalMarginDanger && !quantState.killSwitchActive) {
+        quantState.killSwitchActive = true;
+        quantState.killSwitchReason = `MARGIN DANGER AUTO-KILL: ${marginRep.dangerReason || 'Broker margin >= 75%'}`;
+        quantState.forexEngineEnabled = false;
+        quantState.onchainEngineEnabled = false;
+        quantState.liveTradingEnabled = false;
+        const openSyms = quantState.positions.filter((p) => p.status === 'OPEN').map((p) => p.symbol);
+        await cancelAllOpenBrokerOrders(openSyms).catch(() => null);
+        appendAudit('critical', 'RISK_ENGINE', quantState.killSwitchReason);
+        void dispatchEmergencyAlert({
+          severity: 'critical',
+          title: 'AHRAXHY MARGIN LIQUIDATION PROTECTION TRIPPED',
+          message: `[margin-reconciler] ${quantState.killSwitchReason}`,
+        });
+        changed = true;
+      }
+    } catch {
+      // non-fatal broker check error
+    }
+  }
+
   // Check Global Daily Loss & Portfolio Max Drawdown Circuit Breakers
   rollDailyEquityIfNeeded();
   const unrealized = quantState.positions
@@ -2638,7 +2935,14 @@ async function monitorOpenPositionsAndCircuitBreakers(): Promise<number> {
     quantState.forexEngineEnabled = false;
     quantState.onchainEngineEnabled = false;
     quantState.liveTradingEnabled = false;
+    const openSyms = quantState.positions.filter((p) => p.status === 'OPEN').map((p) => p.symbol);
+    await cancelAllOpenBrokerOrders(openSyms).catch(() => null);
     appendAudit('critical', 'RISK_ENGINE', `AUTOMATIC KILL-SWITCH TRIGGERED: ${quantState.killSwitchReason}`);
+    void dispatchEmergencyAlert({
+      severity: 'critical',
+      title: 'AHRAXHY DRAWDOWN CIRCUIT BREAKER TRIPPED',
+      message: `[risk-engine] ${quantState.killSwitchReason}`,
+    });
     changed = true;
   }
 
@@ -2799,6 +3103,8 @@ async function runAutonomousBotCycle(forceMulti = false): Promise<{
 function startAutonomousQuantCoordinator(): void {
   if (coordinatorStarted) return;
   coordinatorStarted = true;
+  // Boot real-time WebSocket mark price stream (Coinbase global WS — zero US geo-block, #8)
+  startLiveMarkWebSocketStream();
   // Position SL/TP/Break-Even/Drawdown monitor every 20s
   setInterval(() => {
     void monitorOpenPositionsAndCircuitBreakers();
