@@ -1204,7 +1204,7 @@ export function recordLiveSystemError(input: {
           });
         }
       }
-      if (executedNotes.length > 0) {
+      if (executedNotes.length > 0 && !isAutoReportsPaused(store)) {
         const devops = getExpertById('devops_updater');
         store.messages.push({
           id: `msg_${randomBytes(6).toString('hex')}`,
@@ -1223,9 +1223,10 @@ export function recordLiveSystemError(input: {
       }
     }
 
-    // Trigger autonomous full 7-AI zero-error engineering sweep on critical/repeated errors (max once per 5 min)
+    // Trigger autonomous full 7-AI zero-error engineering sweep only when auto-reports are explicitly enabled
     const unresolvedCount = store.errors.filter((e) => !e.resolved).length;
     if (
+      !isAutoReportsPaused(store) &&
       (severity === 'critical' ||
         input.category === 'ai_council' ||
         input.category === 'frontend' ||
@@ -1234,6 +1235,7 @@ export function recordLiveSystemError(input: {
     ) {
       lastAutoSweepScheduleTs = now;
       const sweepTimer = setTimeout(() => {
+        if (isAutoReportsPaused()) return;
         void runAutonomousZeroErrorSweep('auto_critical_error');
       }, 2500);
       sweepTimer.unref();
@@ -4044,15 +4046,30 @@ export async function runAutonomousZeroErrorSweep(
 
 function isAutoReportsPaused(store?: AiCouncilStoreData): boolean {
   const envPaused = String(process.env.AI_AUTO_REPORTS_PAUSED || '').trim().toLowerCase();
+  if (envPaused === 'false' || envPaused === '0' || envPaused === 'no') {
+    return false;
+  }
   if (envPaused === 'true' || envPaused === '1' || envPaused === 'yes') {
     return true;
   }
   const activeStore = store || readAiCouncilStore();
-  return Boolean(activeStore.schedule?.autoReportsPaused);
+  // Default to PAUSED (CEO-command-only mode) unless explicitly resumed via `washa taarifa` / `resume reports`.
+  return activeStore.schedule?.autoReportsPaused !== false;
 }
 
 export function startAiCouncilSchedulers(): void {
-  // Initial silent self-healing & zero-error verification shortly after server boot
+  // Clear any stale historical AI error banner on fresh boot
+  try {
+    const bootStore = readAiCouncilStore();
+    if (bootStore.schedule.lastGeminiError) {
+      bootStore.schedule.lastGeminiError = null;
+      writeAiCouncilStore(bootStore);
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // Initial silent self-healing & zero-error verification shortly after server boot (only if auto-reports enabled)
   const selfHealBootTimer = setTimeout(() => {
     if (isAutoReportsPaused()) return;
     void runAutonomousZeroErrorSweep('startup');
