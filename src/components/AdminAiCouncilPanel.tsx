@@ -43,6 +43,12 @@ import {
   saveLiveSystemUiConfig,
   type LiveSystemUiConfig,
 } from '../lib/firebase';
+import aiCooAvatar from '../assets/images/ai_coo_mercer_1797625993146.jpg';
+import aiCfoAvatar from '../assets/images/ai_cfo_sterling_1797625993735.jpg';
+import aiCisoAvatar from '../assets/images/ai_ciso_kovacs_1797625994979.jpg';
+import aiDevAvatar from '../assets/images/ai_dev_chen_1797625994971.jpg';
+import aiDevopsAvatar from '../assets/images/ai_devops_amina_1797625997201.jpg';
+import aiPartnerAvatar from '../assets/images/ai_partner_priya_1797625998401.jpg';
 
 type AiExpertRoleId =
   | 'cfo_accountant'
@@ -273,51 +279,146 @@ type CouncilSubTab = 'chat' | 'governance' | 'errors' | 'treasury' | 'roster';
 
 const EXPERT_STYLE_MAP: Record<
   AiExpertRoleId,
-  { nameText: string; dotBg: string; quoteBorder: string; initials: string }
+  {
+    nameText: string;
+    dotBg: string;
+    ringClass: string;
+    quoteBorder: string;
+    initials: string;
+    avatarSrc?: string;
+    zoomCrop?: boolean;
+  }
 > = {
   cfo_accountant: {
     nameText: 'text-amber-700 dark:text-amber-300',
     dotBg: 'bg-amber-500',
+    ringClass: 'ring-amber-400/70',
     quoteBorder: 'border-l-amber-500',
     initials: 'VS',
+    avatarSrc: aiCfoAvatar,
   },
   ciso_security: {
     nameText: 'text-rose-700 dark:text-rose-400',
     dotBg: 'bg-rose-500',
+    ringClass: 'ring-rose-400/70',
     quoteBorder: 'border-l-rose-500',
     initials: 'EK',
+    avatarSrc: aiCisoAvatar,
   },
   lead_developer: {
     nameText: 'text-sky-700 dark:text-sky-400',
     dotBg: 'bg-sky-500',
+    ringClass: 'ring-sky-400/70',
     quoteBorder: 'border-l-sky-500',
     initials: 'MC',
+    avatarSrc: aiDevAvatar,
   },
   devops_updater: {
     nameText: 'text-emerald-700 dark:text-emerald-400',
     dotBg: 'bg-emerald-500',
+    ringClass: 'ring-emerald-400/70',
     quoteBorder: 'border-l-emerald-500',
     initials: 'AA',
+    avatarSrc: aiDevopsAvatar,
+    zoomCrop: true,
   },
   chief_compliance: {
     nameText: 'text-purple-700 dark:text-purple-400',
     dotBg: 'bg-purple-500',
+    ringClass: 'ring-purple-400/70',
     quoteBorder: 'border-l-purple-500',
     initials: 'HL',
   },
   partner_api_lead: {
     nameText: 'text-cyan-700 dark:text-cyan-400',
     dotBg: 'bg-cyan-500',
+    ringClass: 'ring-cyan-400/70',
     quoteBorder: 'border-l-cyan-500',
     initials: 'PS',
+    avatarSrc: aiPartnerAvatar,
   },
   coo_orchestrator: {
     nameText: 'text-yellow-700 dark:text-yellow-300',
     dotBg: 'bg-yellow-500',
+    ringClass: 'ring-yellow-400/70',
     quoteBorder: 'border-l-yellow-500',
     initials: 'JM',
+    avatarSrc: aiCooAvatar,
   },
 };
+
+function AiExpertAvatar({
+  roleId,
+  name,
+  size = 'md',
+}: {
+  roleId?: string;
+  name?: string;
+  size?: 'xs' | 'md' | 'lg';
+}) {
+  const style =
+    EXPERT_STYLE_MAP[(roleId as AiExpertRoleId) || 'coo_orchestrator'] ||
+    EXPERT_STYLE_MAP.coo_orchestrator;
+  const dim =
+    size === 'xs'
+      ? 'w-4 h-4'
+      : size === 'lg'
+      ? 'w-11 h-11'
+      : 'w-8 h-8';
+  const ring = size === 'xs' ? 'ring-1' : 'ring-2';
+
+  if (style.avatarSrc) {
+    return (
+      <div
+        className={`${dim} rounded-full overflow-hidden shrink-0 ${ring} ${style.ringClass} bg-[#111B21] shadow-sm`}
+      >
+        <img
+          src={style.avatarSrc}
+          alt={name || style.initials}
+          referrerPolicy="no-referrer"
+          className={`w-full h-full object-cover object-top ${style.zoomCrop ? 'scale-125' : ''}`}
+        />
+      </div>
+    );
+  }
+
+  // Bespoke illustrated executive portrait avatar for Dr. Henrik Lindqvist (Chief Compliance)
+  return (
+    <div
+      className={`${dim} rounded-full overflow-hidden shrink-0 ${ring} ${style.ringClass} bg-gradient-to-br from-[#2B174D] via-[#1C1233] to-[#0D0A1A] shadow-sm flex items-center justify-center`}
+      title={name || 'Dr. Henrik Lindqvist'}
+    >
+      <svg viewBox="0 0 64 64" className="w-full h-full" aria-hidden="true">
+        <defs>
+          <radialGradient id="henrikBg" cx="50%" cy="35%" r="65%">
+            <stop offset="0%" stopColor="#6D28D9" stopOpacity="0.55" />
+            <stop offset="100%" stopColor="#120B24" stopOpacity="1" />
+          </radialGradient>
+        </defs>
+        <rect width="64" height="64" fill="url(#henrikBg)" />
+        {/* Tailored Suit & Collar */}
+        <path d="M12 64 C13 49 21 44 32 44 C43 44 51 49 52 64 Z" fill="#1E1B2E" />
+        <path d="M25 45 L32 56 L39 45 Z" fill="#F8FAFC" />
+        <path d="M30 49 L32 60 L34 49 L32 47 Z" fill="#A855F7" />
+        {/* Neck & Face */}
+        <rect x="28" y="36" width="8" height="10" rx="3" fill="#E8C3A8" />
+        <ellipse cx="32" cy="27" rx="11.5" ry="13.5" fill="#F1CFB6" />
+        {/* Silver-Blonde Executive Hair */}
+        <path
+          d="M20 24 C20 14 26 11 33 11 C40 11 44 15 44 24 C42 19 38 17 32 17 C26 17 22 19 20 24 Z"
+          fill="#CBD5E1"
+        />
+        {/* Minimalist Glasses & Calm Expression */}
+        <rect x="23.5" y="24" width="7" height="4.5" rx="1.5" fill="none" stroke="#334155" strokeWidth="1.2" />
+        <rect x="33.5" y="24" width="7" height="4.5" rx="1.5" fill="none" stroke="#334155" strokeWidth="1.2" />
+        <line x1="30.5" y1="26" x2="33.5" y2="26" stroke="#334155" strokeWidth="1.2" />
+        <circle cx="27" cy="26.3" r="1.1" fill="#1E293B" />
+        <circle cx="37" cy="26.3" r="1.1" fill="#1E293B" />
+        <path d="M28.5 33.5 Q32 35.8 35.5 33.5" fill="none" stroke="#9A6B54" strokeWidth="1.4" strokeLinecap="round" />
+      </svg>
+    </div>
+  );
+}
 
 function fmtFullDateTime(ts?: number): string {
   if (!ts) return '—';
@@ -1810,12 +1911,14 @@ export function AdminAiCouncilPanel({
                     )}
 
                     <div className={`flex items-end gap-1.5 ${isCeo ? 'justify-end' : 'justify-start'}`}>
-                      {/* Small WhatsApp Contact Avatar for incoming AI expert */}
+                      {/* Executive Studio DP Avatar for incoming AI expert */}
                       {!isCeo && (
-                        <div
-                          className={`w-7 h-7 rounded-full ${roleStyle?.dotBg || 'bg-emerald-600'} text-white text-[10px] font-bold flex items-center justify-center shrink-0 mb-0.5 shadow-sm`}
-                        >
-                          {roleStyle?.initials || 'AI'}
+                        <div className="mb-0.5 shrink-0">
+                          <AiExpertAvatar
+                            roleId={msg.senderId}
+                            name={msg.senderName}
+                            size="md"
+                          />
                         </div>
                       )}
 
@@ -2014,7 +2117,6 @@ export function AdminAiCouncilPanel({
                 @All 7
               </button>
               {(state?.experts || []).map((exp) => {
-                const style = EXPERT_STYLE_MAP[exp.id] || EXPERT_STYLE_MAP.coo_orchestrator;
                 const active = targetRole === exp.id;
                 return (
                   <button
@@ -2024,13 +2126,13 @@ export function AdminAiCouncilPanel({
                       setTargetRole(exp.id);
                       inputRef.current?.focus();
                     }}
-                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0 inline-flex items-center gap-1.5 transition-colors ${
+                    className={`pl-1.5 pr-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0 inline-flex items-center gap-1.5 transition-colors ${
                       active
                         ? 'bg-[#075E54] dark:bg-[#00A884] text-white dark:text-[#0B141A]'
                         : 'bg-white dark:bg-[#2A3942] text-[#54656F] dark:text-[#AEBAC1]'
                     }`}
                   >
-                    <span className={`w-2 h-2 rounded-full ${style.dotBg}`} />
+                    <AiExpertAvatar roleId={exp.id} name={exp.name} size="xs" />
                     <span>{exp.shortTitle}</span>
                   </button>
                 );
@@ -2557,19 +2659,14 @@ export function AdminAiCouncilPanel({
         <div className={`flex-1 min-h-0 overflow-y-auto overscroll-contain pb-12 ${standaloneFullPage ? 'p-3 sm:p-5' : ''}`}>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {(state?.experts || []).map((exp) => {
-              const style = EXPERT_STYLE_MAP[exp.id] || EXPERT_STYLE_MAP.coo_orchestrator;
               return (
                 <div
                   key={exp.id}
                   className="p-4 rounded-2xl border border-amber-900/12 dark:border-amber-400/15 bg-white dark:bg-[#120F1F] space-y-2"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
-                      <span
-                        className={`w-8 h-8 rounded-full ${style.dotBg} text-white text-xs font-bold flex items-center justify-center shrink-0`}
-                      >
-                        {style.initials}
-                      </span>
+                    <div className="flex items-center gap-3">
+                      <AiExpertAvatar roleId={exp.id} name={exp.name} size="lg" />
                       <div>
                         <div className="text-sm font-bold text-[#18122B] dark:text-[#FAF5E8]">
                           {exp.name}

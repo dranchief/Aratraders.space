@@ -387,9 +387,16 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
           }
 
           const data = (await res.json()) as {
-            choices?: Array<{ message?: { content?: string | null } }>;
+            choices?: Array<{ message?: { content?: unknown } }>;
+            result?: { response?: unknown };
           };
-          const content = String(data?.choices?.[0]?.message?.content || '').trim();
+          const rawChoice = data?.choices?.[0]?.message?.content ?? data?.result?.response;
+          let content = '';
+          if (typeof rawChoice === 'string') {
+            content = rawChoice.trim();
+          } else if (rawChoice && typeof rawChoice === 'object') {
+            content = JSON.stringify(rawChoice).trim();
+          }
           if (!content) {
             recordProviderFailure({ provider: providerId, errorMessage: `${model} returned empty content` });
             throw new Error(`${providerId}/${model} returned empty content.`);

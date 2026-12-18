@@ -1029,21 +1029,58 @@ function parseCouncilJsonOutput(rawText: string): ParsedCouncilOutput {
     const repaired = repairLooseJsonString(cand);
     for (const attempt of [cand, repaired]) {
       try {
-        const parsed = JSON.parse(attempt) as Partial<ParsedCouncilOutput>;
-        if (parsed && typeof parsed === 'object') {
-          return {
-            sessionSummary: String(parsed.sessionSummary || 'Executive analysis complete.'),
-            dialogue: Array.isArray(parsed.dialogue) ? parsed.dialogue : [],
-            decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
-            actions: Array.isArray(parsed.actions) ? parsed.actions : [],
-          };
+        const rawObj = JSON.parse(attempt) as Record<string, unknown>;
+        if (rawObj && typeof rawObj === 'object' && !Array.isArray(rawObj)) {
+          const rawTurns = Array.isArray(rawObj.dialogue)
+            ? rawObj.dialogue
+            : Array.isArray(rawObj.responses)
+            ? rawObj.responses
+            : Array.isArray(rawObj.messages)
+            ? rawObj.messages
+            : Array.isArray(rawObj.turns)
+            ? rawObj.turns
+            : [];
+
+          let dialogue = rawTurns
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+            .map((item) => ({
+              roleId: String(item.roleId || item.role || item.expert || 'coo_orchestrator'),
+              replyTo: String(item.replyTo || 'ceo'),
+              message: String(item.message || item.content || item.text || item.reply || '').trim(),
+            }))
+            .filter((t) => t.message.length > 0);
+
+          const fallbackText = String(
+            rawObj.message || rawObj.reply || rawObj.response || rawObj.answer || rawObj.sessionSummary || ''
+          ).trim();
+
+          if (dialogue.length === 0 && fallbackText.length > 0) {
+            dialogue = [
+              {
+                roleId: String(rawObj.roleId || rawObj.role || 'coo_orchestrator'),
+                replyTo: 'ceo',
+                message: fallbackText,
+              },
+            ];
+          }
+
+          if (dialogue.length > 0 || (Array.isArray(rawObj.actions) && rawObj.actions.length > 0)) {
+            return {
+              sessionSummary: String(rawObj.sessionSummary || fallbackText || 'Executive analysis complete.').slice(0, 500),
+              dialogue,
+              decisions: Array.isArray(rawObj.decisions)
+                ? rawObj.decisions.map((d) => String(d || '').trim()).filter(Boolean)
+                : [],
+              actions: Array.isArray(rawObj.actions) ? (rawObj.actions as ParsedCouncilOutput['actions']) : [],
+            };
+          }
         }
       } catch {
         // try next recovery candidate
       }
     }
   }
-  throw new Error('Malformed JSON returned by AI model.');
+  throw new Error('Malformed JSON or empty dialogue returned by AI model.');
 }
 
 function extractPlainTextFromContents(contents: string | Part[]): {
@@ -4097,7 +4134,23 @@ async function handleCeoCouncilMessageInternal(input: {
         : '';
 
     const replies: AiCouncilChatMessage[] = [];
-    const turns = Array.isArray(parsed.dialogue) ? parsed.dialogue.slice(0, 7) : [];
+    const rawTurns = Array.isArray(parsed.dialogue)
+      ? parsed.dialogue.filter((t) => String(t?.message || '').trim().length > 0).slice(0, 7)
+      : [];
+    const turns =
+      rawTurns.length > 0
+        ? rawTurns
+        : [
+            {
+              roleId: input.targetRoleId && input.targetRoleId !== 'all' ? input.targetRoleId : 'coo_orchestrator',
+              replyTo: 'ceo',
+              message:
+                String(parsed.sessionSummary || '').trim() ||
+                (executed.length > 0
+                  ? `Hatua ${executed.length} zimetekelezwa kwenye seva ya Aratraders.`
+                  : 'Ombi lako limepokelewa na Baraza la AI 7 la Aratraders.'),
+            },
+          ];
     const baseTs = Date.now();
     turns.forEach((turn, idx) => {
       const roleId: AiExpertRoleId = VALID_ROLE_IDS.has(turn.roleId as AiExpertRoleId)
