@@ -19936,9 +19936,19 @@ function buildAiCouncilTelemetrySnapshot(): SystemTelemetrySnapshot {
     ? cardStore.pendingPartnerPayouts
     : [];
 
+  const officialPublicUrl = resolvePublicApiBaseUrl();
+  let officialDomain = 'aratraders.space';
+  try {
+    officialDomain = new URL(officialPublicUrl).hostname || 'aratraders.space';
+  } catch {
+    officialDomain = 'aratraders.space';
+  }
+
   return {
     timestampIso: new Date().toISOString(),
     systemVersion: SYSTEM_VERSION,
+    officialDomain,
+    officialPublicUrl,
     treasuryCard: treasuryCard
       ? {
           id: treasuryCard.id,

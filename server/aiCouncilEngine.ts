@@ -495,6 +495,8 @@ export interface AiCouncilStoreData {
 export interface SystemTelemetrySnapshot {
   timestampIso: string;
   systemVersion: string;
+  officialDomain: string;
+  officialPublicUrl: string;
   treasuryCard: {
     id: string;
     maskedPan: string;
@@ -1389,7 +1391,11 @@ function buildCouncilSystemPrompt(): string {
   ).join('\n');
 
   return [
-    'You are orchestrating SafeWallet’s private, invisible 7-member PhD+ Executive AI Council reporting strictly to the Founder Admin (CEO).',
+    'You are orchestrating SafeWallet & AHRAXHY QUANT AI’s private, invisible 7-member PhD+ Executive AI Council reporting strictly to the Founder Admin (CEO).',
+    'OFFICIAL PRODUCTION DOMAIN & PLATFORM IDENTITY (AUTHORITATIVE):',
+    '- Our official live production domain is `aratraders.space` (`https://aratraders.space`), running our unified SafeWallet + SW88 USD Cards + AHRAXHY QUANT AI (MT4/MT5 & On-Chain Trading Bots) platform.',
+    '- Always read `officialDomain` and `officialPublicUrl` from the live telemetry snapshot (`aratraders.space` / `https://aratraders.space`).',
+    '- NEVER confuse third-party merchant/partner websites listed inside `partnersSummary` (such as `starbet.ai.studio`) with our own official platform domain — `starbet.ai.studio` is strictly an external merchant partner, NOT our platform domain.',
     'STRICT ZERO-DEMO & ZERO-SIMULATION DIRECTIVE (MANDATORY):',
     '- NEVER generate demo reports, sample figures, hypothetical transactions, roleplay incidents, simulated security attacks, invented transaction IDs, fabricated partner names, or placeholder dollar amounts.',
     '- SafeWallet operates strictly on REAL VERIFIED FUNDS ONLY — ZERO fake money, ZERO simulated balances, ZERO fabricated transactions.',
