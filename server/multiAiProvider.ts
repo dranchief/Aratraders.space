@@ -2,12 +2,12 @@
  * Aratraders Multi-AI Provider & Automatic Failover Engine
  *
  * Allows AI 7 Executive Council to run independently of any single AI vendor.
- * Supports: Groq, OpenRouter, DeepSeek, OpenAI, and Google Gemini via server-side
+ * Supports: Groq, OpenRouter, xAI (Grok), DeepSeek, OpenAI, and Google Gemini via server-side
  * process.env keys only. Automatically fails over in <1s whenever a provider hits
  * high-demand spikes (503), rate limits (429), or quota caps.
  */
 
-export type ExternalAiProviderId = 'groq' | 'openrouter' | 'deepseek' | 'openai';
+export type ExternalAiProviderId = 'groq' | 'openrouter' | 'xai' | 'deepseek' | 'openai';
 export type AnyAiProviderId = 'gemini' | ExternalAiProviderId;
 
 export interface AiProvidersStatus {
@@ -15,6 +15,7 @@ export interface AiProvidersStatus {
   gemini: boolean;
   groq: boolean;
   openrouter: boolean;
+  xai: boolean;
   deepseek: boolean;
   openai: boolean;
   configuredProviders: AnyAiProviderId[];
@@ -52,6 +53,15 @@ const PROVIDER_CONFIGS: Record<ExternalAiProviderId, ProviderEndpointConfig> = {
       'X-Title': 'Aratraders AI Executive Council',
     },
   },
+  xai: {
+    id: 'xai',
+    envKey: 'XAI_API_KEY',
+    endpointUrl: 'https://api.x.ai/v1/chat/completions',
+    models: [
+      String(process.env.XAI_MODEL || '').trim() || 'grok-3-mini',
+      'grok-2-latest',
+    ],
+  },
   deepseek: {
     id: 'deepseek',
     envKey: 'DEEPSEEK_API_KEY',
@@ -82,6 +92,7 @@ export function getPrimaryAiProviderPreference(): AnyAiProviderId | 'auto' {
     pref === 'gemini' ||
     pref === 'groq' ||
     pref === 'openrouter' ||
+    pref === 'xai' ||
     pref === 'deepseek' ||
     pref === 'openai'
   ) {
@@ -94,12 +105,14 @@ export function getConfiguredAiProvidersStatus(): AiProvidersStatus {
   const gemini = Boolean(readProviderKey('GEMINI_API_KEY'));
   const groq = Boolean(readProviderKey('GROQ_API_KEY'));
   const openrouter = Boolean(readProviderKey('OPENROUTER_API_KEY'));
+  const xai = Boolean(readProviderKey('XAI_API_KEY'));
   const deepseek = Boolean(readProviderKey('DEEPSEEK_API_KEY'));
   const openai = Boolean(readProviderKey('OPENAI_API_KEY'));
 
   const configuredProviders: AnyAiProviderId[] = [];
   if (groq) configuredProviders.push('groq');
   if (openrouter) configuredProviders.push('openrouter');
+  if (xai) configuredProviders.push('xai');
   if (deepseek) configuredProviders.push('deepseek');
   if (openai) configuredProviders.push('openai');
   if (gemini) configuredProviders.push('gemini');
@@ -109,6 +122,7 @@ export function getConfiguredAiProvidersStatus(): AiProvidersStatus {
     gemini,
     groq,
     openrouter,
+    xai,
     deepseek,
     openai,
     configuredProviders,
@@ -117,7 +131,7 @@ export function getConfiguredAiProvidersStatus(): AiProvidersStatus {
 
 export function hasAnyExternalOpenAiCompatibleProvider(): boolean {
   const s = getConfiguredAiProvidersStatus();
-  return s.groq || s.openrouter || s.deepseek || s.openai;
+  return s.groq || s.openrouter || s.xai || s.deepseek || s.openai;
 }
 
 export function hasAnyConfiguredAiProvider(): boolean {
@@ -125,7 +139,7 @@ export function hasAnyConfiguredAiProvider(): boolean {
 }
 
 function getOrderedExternalProviders(): ExternalAiProviderId[] {
-  const baseOrder: ExternalAiProviderId[] = ['groq', 'openrouter', 'deepseek', 'openai'];
+  const baseOrder: ExternalAiProviderId[] = ['groq', 'openrouter', 'xai', 'deepseek', 'openai'];
   const pref = getPrimaryAiProviderPreference();
   const ordered =
     pref !== 'auto' && pref !== 'gemini'
@@ -166,7 +180,7 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
   const providers = getOrderedExternalProviders();
   if (providers.length === 0) {
     throw new Error(
-      'No fallback AI provider configured (set GROQ_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY, or OPENAI_API_KEY in .env).'
+      'No fallback AI provider configured (set GROQ_API_KEY, OPENROUTER_API_KEY, XAI_API_KEY, DEEPSEEK_API_KEY, or OPENAI_API_KEY in .env).'
     );
   }
 
