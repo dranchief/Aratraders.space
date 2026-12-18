@@ -44,9 +44,12 @@ const PROVIDER_CONFIGS: Record<ExternalAiProviderId, ProviderEndpointConfig> = {
     envKey: 'OPENROUTER_API_KEY',
     endpointUrl: 'https://openrouter.ai/api/v1/chat/completions',
     models: [
-      String(process.env.OPENROUTER_MODEL || '').trim() || 'deepseek/deepseek-chat-v3-0324:free',
+      'openrouter/free',
+      String(process.env.OPENROUTER_MODEL || '').trim() || 'meta-llama/llama-3.3-70b-instruct:free',
       'meta-llama/llama-3.3-70b-instruct:free',
-      'google/gemini-2.0-flash-exp:free',
+      'deepseek/deepseek-r1-0528:free',
+      'qwen/qwen3-235b-a22b:free',
+      'google/gemma-3-27b-it:free',
     ],
     extraHeaders: {
       'HTTP-Referer': 'https://aratraders.space',
@@ -187,7 +190,7 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
   let lastError: unknown = new Error('All fallback AI providers failed.');
   const fullSystem = `${params.systemInstruction}\n${JSON_CONTRACT_REMINDER}`;
   // Trim oversized telemetry safely for 32k-128k context models while keeping all critical data
-  const boundedPrompt = params.userPrompt.slice(0, 64_000);
+  const boundedPrompt = params.userPrompt.slice(0, 36_000);
 
   for (const providerId of providers) {
     const cfg = PROVIDER_CONFIGS[providerId];
@@ -197,40 +200,67 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
     // Deduplicate models list per provider
     const uniqueModels = Array.from(new Set(cfg.models.filter(Boolean)));
     for (const model of uniqueModels) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 35_000);
-      try {
-        const res = await fetch(cfg.endpointUrl, {
-          method: 'POST',
-          signal: controller.signal,
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-            Authorization: `Bearer ${apiKey}`,
-            ...(cfg.extraHeaders || {}),
-          },
-          body: JSON.stringify({
+      // OpenRouter free upstream providers frequently reject response_format: json_object with HTTP 400.
+      // Omit response_format for OpenRouter free routes and rely on JSON_CONTRACT_REMINDER + JSON extractor.
+      const isOpenRouterFree =
+        providerId === 'openrouter' && (model === 'openrouter/free' || model.endsWith(':free'));
+
+      const sendRequest = async (includeJsonFormat: boolean): Promise<string> => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 35_000);
+        try {
+          const payload: Record<string, unknown> = {
             model,
             temperature: 0.25,
-            response_format: { type: 'json_object' },
             messages: [
               { role: 'system', content: fullSystem },
               { role: 'user', content: boundedPrompt },
             ],
-          }),
-        });
+          };
+          if (includeJsonFormat) {
+            payload.response_format = { type: 'json_object' };
+          }
+          const res = await fetch(cfg.endpointUrl, {
+            method: 'POST',
+            signal: controller.signal,
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+              ...(cfg.extraHeaders || {}),
+            },
+            body: JSON.stringify(payload),
+          });
 
-        if (!res.ok) {
-          const errBody = (await res.text().catch(() => '')).slice(0, 220);
-          throw new Error(`${providerId}/${model} HTTP ${res.status}: ${errBody}`);
+          if (!res.ok) {
+            const errBody = (await res.text().catch(() => '')).slice(0, 220);
+            throw new Error(`${providerId}/${model} HTTP ${res.status}: ${errBody}`);
+          }
+
+          const data = (await res.json()) as {
+            choices?: Array<{ message?: { content?: string | null } }>;
+          };
+          const content = String(data?.choices?.[0]?.message?.content || '').trim();
+          if (!content) {
+            throw new Error(`${providerId}/${model} returned empty content.`);
+          }
+          return content;
+        } finally {
+          clearTimeout(timer);
         }
+      };
 
-        const data = (await res.json()) as {
-          choices?: Array<{ message?: { content?: string | null } }>;
-        };
-        const content = String(data?.choices?.[0]?.message?.content || '').trim();
-        if (!content) {
-          throw new Error(`${providerId}/${model} returned empty content.`);
+      try {
+        let content: string;
+        try {
+          content = await sendRequest(!isOpenRouterFree);
+        } catch (firstErr) {
+          const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+          if (!isOpenRouterFree && /HTTP 400/i.test(msg) && /response_format|json_object/i.test(msg)) {
+            content = await sendRequest(false);
+          } else {
+            throw firstErr;
+          }
         }
 
         return {
@@ -240,8 +270,11 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
         };
       } catch (err) {
         lastError = err;
-      } finally {
-        clearTimeout(timer);
+        // Stop burning extra models on the same provider if account balance/key is invalid (401/402)
+        const errText = err instanceof Error ? err.message : String(err);
+        if (/HTTP (401|402)\b|insufficient balance/i.test(errText)) {
+          break;
+        }
       }
     }
   }

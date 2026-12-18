@@ -1020,7 +1020,12 @@ async function generateCouncilContentWithRetry(params: {
   const preferExternalFirst =
     !hasBinaryMedia &&
     hasExternalFallback &&
-    (pref === 'groq' || pref === 'openrouter' || pref === 'deepseek' || pref === 'openai' || !params.ai);
+    (pref === 'groq' ||
+      pref === 'openrouter' ||
+      pref === 'xai' ||
+      pref === 'deepseek' ||
+      pref === 'openai' ||
+      !params.ai);
 
   let lastError: unknown = new Error('AI Council request did not complete.');
 
