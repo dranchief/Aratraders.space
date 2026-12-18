@@ -7,13 +7,14 @@
  * high-demand spikes (503), rate limits (429), or quota caps.
  */
 
-export type ExternalAiProviderId = 'groq' | 'openrouter' | 'xai' | 'deepseek' | 'openai';
+export type ExternalAiProviderId = 'groq' | 'cloudflare' | 'openrouter' | 'xai' | 'deepseek' | 'openai';
 export type AnyAiProviderId = 'gemini' | ExternalAiProviderId;
 
 export interface AiProvidersStatus {
   primaryPreference: AnyAiProviderId | 'auto';
   gemini: boolean;
   groq: boolean;
+  cloudflare: boolean;
   openrouter: boolean;
   xai: boolean;
   deepseek: boolean;
@@ -37,6 +38,16 @@ const PROVIDER_CONFIGS: Record<ExternalAiProviderId, ProviderEndpointConfig> = {
     models: [
       String(process.env.GROQ_MODEL || '').trim() || 'llama-3.3-70b-versatile',
       'llama-3.1-8b-instant',
+    ],
+  },
+  cloudflare: {
+    id: 'cloudflare',
+    envKey: 'CLOUDFLARE_API_TOKEN',
+    endpointUrl: 'https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1/chat/completions',
+    models: [
+      String(process.env.CLOUDFLARE_MODEL || '').trim() || '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+      '@cf/meta/llama-3.1-8b-instruct-fast',
+      '@cf/meta/llama-3.1-8b-instruct',
     ],
   },
   openrouter: {
@@ -89,6 +100,17 @@ function readProviderKey(envName: string): string {
   return val;
 }
 
+function readCloudflareAccountId(): string {
+  const val = readProviderKey('CLOUDFLARE_ACCOUNT_ID');
+  return /^[a-f0-9]{16,64}$/i.test(val) ? val : '';
+}
+
+function isExternalProviderConfigured(id: ExternalAiProviderId): boolean {
+  if (!readProviderKey(PROVIDER_CONFIGS[id].envKey)) return false;
+  if (id === 'cloudflare') return Boolean(readCloudflareAccountId());
+  return true;
+}
+
 export function getPrimaryAiProviderPreference(): AnyAiProviderId | 'auto' {
   const pref = String(process.env.AI_PRIMARY_PROVIDER || 'auto')
     .trim()
@@ -96,6 +118,7 @@ export function getPrimaryAiProviderPreference(): AnyAiProviderId | 'auto' {
   if (
     pref === 'gemini' ||
     pref === 'groq' ||
+    pref === 'cloudflare' ||
     pref === 'openrouter' ||
     pref === 'xai' ||
     pref === 'deepseek' ||
@@ -108,14 +131,16 @@ export function getPrimaryAiProviderPreference(): AnyAiProviderId | 'auto' {
 
 export function getConfiguredAiProvidersStatus(): AiProvidersStatus {
   const gemini = Boolean(readProviderKey('GEMINI_API_KEY'));
-  const groq = Boolean(readProviderKey('GROQ_API_KEY'));
-  const openrouter = Boolean(readProviderKey('OPENROUTER_API_KEY'));
-  const xai = Boolean(readProviderKey('XAI_API_KEY'));
-  const deepseek = Boolean(readProviderKey('DEEPSEEK_API_KEY'));
-  const openai = Boolean(readProviderKey('OPENAI_API_KEY'));
+  const groq = isExternalProviderConfigured('groq');
+  const cloudflare = isExternalProviderConfigured('cloudflare');
+  const openrouter = isExternalProviderConfigured('openrouter');
+  const xai = isExternalProviderConfigured('xai');
+  const deepseek = isExternalProviderConfigured('deepseek');
+  const openai = isExternalProviderConfigured('openai');
 
   const configuredProviders: AnyAiProviderId[] = [];
   if (groq) configuredProviders.push('groq');
+  if (cloudflare) configuredProviders.push('cloudflare');
   if (openrouter) configuredProviders.push('openrouter');
   if (xai) configuredProviders.push('xai');
   if (deepseek) configuredProviders.push('deepseek');
@@ -126,6 +151,7 @@ export function getConfiguredAiProvidersStatus(): AiProvidersStatus {
     primaryPreference: getPrimaryAiProviderPreference(),
     gemini,
     groq,
+    cloudflare,
     openrouter,
     xai,
     deepseek,
@@ -136,7 +162,7 @@ export function getConfiguredAiProvidersStatus(): AiProvidersStatus {
 
 export function hasAnyExternalOpenAiCompatibleProvider(): boolean {
   const s = getConfiguredAiProvidersStatus();
-  return s.groq || s.openrouter || s.xai || s.deepseek || s.openai;
+  return s.groq || s.cloudflare || s.openrouter || s.xai || s.deepseek || s.openai;
 }
 
 export function hasAnyConfiguredAiProvider(): boolean {
@@ -144,14 +170,14 @@ export function hasAnyConfiguredAiProvider(): boolean {
 }
 
 function getOrderedExternalProviders(): ExternalAiProviderId[] {
-  const baseOrder: ExternalAiProviderId[] = ['groq', 'openrouter', 'xai', 'deepseek', 'openai'];
+  const baseOrder: ExternalAiProviderId[] = ['groq', 'cloudflare', 'openrouter', 'xai', 'deepseek', 'openai'];
   const pref = getPrimaryAiProviderPreference();
   const ordered =
     pref !== 'auto' && pref !== 'gemini'
       ? [pref, ...baseOrder.filter((p) => p !== pref)]
       : baseOrder;
 
-  return ordered.filter((id) => Boolean(readProviderKey(PROVIDER_CONFIGS[id].envKey)));
+  return ordered.filter((id) => isExternalProviderConfigured(id));
 }
 
 const JSON_CONTRACT_REMINDER = [
@@ -185,7 +211,7 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
   const providers = getOrderedExternalProviders();
   if (providers.length === 0) {
     throw new Error(
-      'No fallback AI provider configured (set GROQ_API_KEY, OPENROUTER_API_KEY, XAI_API_KEY, DEEPSEEK_API_KEY, or OPENAI_API_KEY in .env).'
+      'No fallback AI provider configured (set GROQ_API_KEY, CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID, OPENROUTER_API_KEY, XAI_API_KEY, DEEPSEEK_API_KEY, or OPENAI_API_KEY in .env).'
     );
   }
 
@@ -199,8 +225,17 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
     const apiKey = readProviderKey(cfg.envKey);
     if (!apiKey) continue;
 
+    let endpointUrl = cfg.endpointUrl;
+    if (providerId === 'cloudflare') {
+      const accountId = readCloudflareAccountId();
+      if (!accountId) continue;
+      endpointUrl = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/v1/chat/completions`;
+    }
+
     // Deduplicate models list per provider
-    const uniqueModels = Array.from(new Set(cfg.models.filter(Boolean)));
+    const runtimeOverrideModel =
+      providerId === 'cloudflare' ? String(process.env.CLOUDFLARE_MODEL || '').trim() : '';
+    const uniqueModels = Array.from(new Set([runtimeOverrideModel, ...cfg.models].filter(Boolean)));
     for (const model of uniqueModels) {
       // OpenRouter free upstream providers frequently reject response_format: json_object with HTTP 400.
       // Omit response_format for OpenRouter free routes and rely on JSON_CONTRACT_REMINDER + JSON extractor.
@@ -222,7 +257,7 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
           if (includeJsonFormat) {
             payload.response_format = { type: 'json_object' };
           }
-          const res = await fetch(cfg.endpointUrl, {
+          const res = await fetch(endpointUrl, {
             method: 'POST',
             signal: controller.signal,
             headers: {
