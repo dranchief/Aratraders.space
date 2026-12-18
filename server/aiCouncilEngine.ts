@@ -2350,10 +2350,18 @@ function executeCouncilActions(
       if (!options?.allowWorkspaceCode) {
         outcome = { outcome: 'blocked', details: 'Workspace code search requires CEO directive or autonomous repair pass.' };
       } else {
-        const searchRes = searchWorkspaceCode(
-          String(act.searchQuery || act.findText || '').trim(),
-          act.directoryPath || 'all'
-        );
+        const actAny = act as unknown as Record<string, unknown>;
+        const resolvedQuery = String(
+          act.searchQuery ||
+            act.findText ||
+            actAny.query ||
+            actAny.pattern ||
+            actAny.keyword ||
+            actAny.term ||
+            ''
+        ).trim();
+        const resolvedDir = String(act.directoryPath || actAny.directory || actAny.dir || 'all').trim() || 'all';
+        const searchRes = searchWorkspaceCode(resolvedQuery, resolvedDir);
         if (searchRes.ok) {
           const linesOut =
             searchRes.matches.length > 0
@@ -2457,42 +2465,71 @@ function executeCouncilActions(
     } else if (actionType === 'inspect_workspace_files') {
       if (!options?.allowWorkspaceCode) {
         outcome = { outcome: 'blocked', details: 'Workspace inspection requires direct CEO directive or repair pass.' };
-      } else if (act.filePath && act.filePath.trim()) {
-        const readRes = readWorkspaceSourceFile(act.filePath, act.startLine, act.endLine);
-        if (readRes.ok && readRes.snippet) {
-          inspectedCodeResults.push(
-            `FILE: ${readRes.relativePath} (total ${readRes.totalLines} lines)\n${readRes.snippet}`
-          );
-          outcome = {
-            outcome: 'executed',
-            details: `Inspected ${readRes.relativePath} (${readRes.totalLines} lines).`,
-          };
-        } else {
-          outcome = { outcome: 'blocked', details: readRes.error || 'Could not inspect file.' };
-        }
       } else {
-        const listRes = listAllowedWorkspaceFiles(act.directoryPath || 'src');
-        if (listRes.ok) {
-          inspectedCodeResults.push(
-            `WORKSPACE FILES (${act.directoryPath || 'src'}, editable=${listRes.editableInCurrentEnv}):\n${listRes.files.join('\n')}`
-          );
-          outcome = {
-            outcome: 'executed',
-            details: `Listed ${listRes.files.length} workspace files (editable=${listRes.editableInCurrentEnv}).`,
-          };
+        const actAny = act as unknown as Record<string, unknown>;
+        const resolvedFilePath = String(act.filePath || actAny.path || actAny.file || '').trim();
+        if (resolvedFilePath) {
+          const readRes = readWorkspaceSourceFile(resolvedFilePath, act.startLine, act.endLine);
+          if (readRes.ok && readRes.snippet) {
+            inspectedCodeResults.push(
+              `FILE: ${readRes.relativePath} (total ${readRes.totalLines} lines)\n${readRes.snippet}`
+            );
+            outcome = {
+              outcome: 'executed',
+              details: `Inspected ${readRes.relativePath} (${readRes.totalLines} lines).`,
+            };
+          } else {
+            outcome = { outcome: 'blocked', details: readRes.error || 'Could not inspect file.' };
+          }
         } else {
-          outcome = { outcome: 'blocked', details: listRes.error || 'Directory listing failed.' };
+          const resolvedDir = String(act.directoryPath || actAny.directory || actAny.dir || 'src').trim() || 'src';
+          const listRes = listAllowedWorkspaceFiles(resolvedDir);
+          if (listRes.ok) {
+            inspectedCodeResults.push(
+              `WORKSPACE FILES (${resolvedDir}, editable=${listRes.editableInCurrentEnv}):\n${listRes.files.join('\n')}`
+            );
+            outcome = {
+              outcome: 'executed',
+              details: `Listed ${listRes.files.length} workspace files (editable=${listRes.editableInCurrentEnv}).`,
+            };
+          } else {
+            outcome = { outcome: 'blocked', details: listRes.error || 'Directory listing failed.' };
+          }
         }
       }
     } else if (actionType === 'edit_workspace_code') {
       if (!options?.allowWorkspaceCode) {
         outcome = { outcome: 'blocked', details: 'Source code edits require an explicit CEO directive or autonomous repair pass.' };
       } else {
+        const actAny = act as unknown as Record<string, unknown>;
+        const resolvedFilePath = String(act.filePath || actAny.path || actAny.file || '').trim();
+        const resolvedFind =
+          typeof act.findText === 'string'
+            ? act.findText
+            : typeof actAny.oldText === 'string'
+            ? actAny.oldText
+            : typeof actAny.targetText === 'string'
+            ? actAny.targetText
+            : undefined;
+        const resolvedReplace =
+          typeof act.replaceText === 'string'
+            ? act.replaceText
+            : typeof actAny.newText === 'string'
+            ? actAny.newText
+            : typeof actAny.replacement === 'string'
+            ? actAny.replacement
+            : undefined;
+        const resolvedFull =
+          typeof act.fullFileContent === 'string'
+            ? act.fullFileContent
+            : typeof actAny.content === 'string'
+            ? actAny.content
+            : undefined;
         const editRes = editWorkspaceSourceFile({
-          relativePath: String(act.filePath || ''),
-          findText: act.findText,
-          replaceText: act.replaceText,
-          fullFileContent: act.fullFileContent,
+          relativePath: resolvedFilePath,
+          findText: resolvedFind,
+          replaceText: resolvedReplace,
+          fullFileContent: resolvedFull,
           editedBy: initiator,
           reason: String(act.reason || 'Autonomous engineering code fix'),
         });
@@ -2503,7 +2540,7 @@ function executeCouncilActions(
           }
           councilHostHooks.executeAction('edit_workspace_code', act, initiator);
         } else {
-          diagnosticFeedback.push(`EDIT FAILED (${String(act.filePath || 'unknown')}): ${editRes.details}`);
+          diagnosticFeedback.push(`EDIT FAILED (${resolvedFilePath || 'unknown'}): ${editRes.details}`);
         }
         outcome = {
           outcome: editRes.ok ? 'executed' : 'blocked',
