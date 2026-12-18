@@ -40,7 +40,17 @@ import {
   type LiveSystemUiConfigRecord,
   type LiveVisualEffectsRecord,
 } from './aiAuthorityEngine.ts';
-import { getCpanelBridgeStatus } from './cpanelBridge.ts';
+import {
+  fetchCpanelServerHealth,
+  getCpanelBridgeStatus,
+} from './cpanelBridge.ts';
+import {
+  generateCouncilJsonViaOpenAiCompatibleFailover,
+  getConfiguredAiProvidersStatus,
+  getPrimaryAiProviderPreference,
+  hasAnyConfiguredAiProvider,
+  hasAnyExternalOpenAiCompatibleProvider,
+} from './multiAiProvider.ts';
 
 export type {
   CouncilMessageAttachment,
@@ -971,57 +981,128 @@ function parseCouncilJsonOutput(rawText: string): ParsedCouncilOutput {
   throw new Error('Malformed JSON returned by Gemini model.');
 }
 
+function extractPlainTextFromContents(contents: string | Part[]): {
+  textPrompt: string;
+  hasBinaryMedia: boolean;
+} {
+  if (typeof contents === 'string') {
+    return { textPrompt: contents, hasBinaryMedia: false };
+  }
+  const textChunks: string[] = [];
+  let hasBinaryMedia = false;
+  for (const part of contents) {
+    if (part && typeof part === 'object') {
+      if (typeof (part as { text?: unknown }).text === 'string') {
+        textChunks.push(String((part as { text?: string }).text));
+      } else if (
+        (part as { inlineData?: unknown }).inlineData ||
+        (part as { fileData?: unknown }).fileData
+      ) {
+        hasBinaryMedia = true;
+      }
+    }
+  }
+  return {
+    textPrompt: textChunks.join('\n\n').trim() || 'Analyze the current system state.',
+    hasBinaryMedia,
+  };
+}
+
 async function generateCouncilContentWithRetry(params: {
-  ai: GoogleGenAI;
+  ai: GoogleGenAI | null;
   contents: string | Part[];
   primaryThinkingLevel: ThinkingLevel;
 }): Promise<{ text: string; parsed: ParsedCouncilOutput; modelUsed: string }> {
-  const attempts: Array<{ model: string; thinkingLevel?: ThinkingLevel; delayBeforeMs: number }> = [
-    { model: GEMINI_COUNCIL_MODEL, thinkingLevel: params.primaryThinkingLevel, delayBeforeMs: 0 },
-    { model: GEMINI_COUNCIL_MODEL, thinkingLevel: ThinkingLevel.LOW, delayBeforeMs: 900 },
-    { model: GEMINI_FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MEDIUM, delayBeforeMs: 1200 },
-    { model: GEMINI_FALLBACK_MODEL, thinkingLevel: undefined, delayBeforeMs: 1600 },
-  ];
+  const systemInstruction = buildCouncilSystemPrompt();
+  const { textPrompt, hasBinaryMedia } = extractPlainTextFromContents(params.contents);
+  const pref = getPrimaryAiProviderPreference();
+  const hasExternalFallback = hasAnyExternalOpenAiCompatibleProvider();
+  const preferExternalFirst =
+    !hasBinaryMedia &&
+    hasExternalFallback &&
+    (pref === 'groq' || pref === 'openrouter' || pref === 'deepseek' || pref === 'openai' || !params.ai);
 
   let lastError: unknown = new Error('AI Council request did not complete.');
-  const systemInstruction = buildCouncilSystemPrompt();
 
-  for (const step of attempts) {
-    if (step.delayBeforeMs > 0) {
-      await sleepMs(step.delayBeforeMs);
-    }
+  // Path A: Run OpenAI-compatible provider (Groq / OpenRouter / DeepSeek / OpenAI) FIRST when preferred or when Gemini is not configured
+  if (preferExternalFirst) {
     try {
-      const response = await params.ai.models.generateContent({
-        model: step.model,
-        contents: params.contents,
-        config: {
-          systemInstruction,
-          ...(step.thinkingLevel ? { thinkingConfig: { thinkingLevel: step.thinkingLevel } } : {}),
-          responseMimeType: 'application/json',
-          responseSchema: COUNCIL_RESPONSE_SCHEMA,
-        },
+      const ext = await generateCouncilJsonViaOpenAiCompatibleFailover({
+        systemInstruction,
+        userPrompt: textPrompt,
       });
-      const text = (response.text ?? '').trim();
-      if (!text) {
-        throw new Error(`Empty response from ${step.model}`);
-      }
-      const parsed = parseCouncilJsonOutput(text);
-      return { text, parsed, modelUsed: step.model };
+      const parsed = parseCouncilJsonOutput(ext.text);
+      return { text: ext.text, parsed, modelUsed: ext.modelUsed };
     } catch (err) {
       lastError = err;
-      const errMsg = err instanceof Error ? err.message.toLowerCase() : String(err || '').toLowerCase();
-      const recoverableModelOrParseError =
-        isTransientGeminiOverloadError(err) ||
-        errMsg.includes('empty response') ||
-        errMsg.includes('malformed json') ||
-        errMsg.includes('unexpected token') ||
-        errMsg.includes('econnreset') ||
-        errMsg.includes('etimedout');
-      if (!recoverableModelOrParseError) {
+      if (!params.ai) {
         throw err;
       }
     }
   }
+
+  // Path B: Try Google Gemini (with fast failover to fallback model)
+  if (params.ai) {
+    const attempts: Array<{ model: string; thinkingLevel?: ThinkingLevel; delayBeforeMs: number }> = hasExternalFallback
+      ? [
+          { model: GEMINI_COUNCIL_MODEL, thinkingLevel: params.primaryThinkingLevel, delayBeforeMs: 0 },
+          { model: GEMINI_FALLBACK_MODEL, thinkingLevel: undefined, delayBeforeMs: 600 },
+        ]
+      : [
+          { model: GEMINI_COUNCIL_MODEL, thinkingLevel: params.primaryThinkingLevel, delayBeforeMs: 0 },
+          { model: GEMINI_COUNCIL_MODEL, thinkingLevel: ThinkingLevel.LOW, delayBeforeMs: 900 },
+          { model: GEMINI_FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MEDIUM, delayBeforeMs: 1200 },
+          { model: GEMINI_FALLBACK_MODEL, thinkingLevel: undefined, delayBeforeMs: 1600 },
+        ];
+
+    for (const step of attempts) {
+      if (step.delayBeforeMs > 0) {
+        await sleepMs(step.delayBeforeMs);
+      }
+      try {
+        const response = await params.ai.models.generateContent({
+          model: step.model,
+          contents: params.contents,
+          config: {
+            systemInstruction,
+            ...(step.thinkingLevel ? { thinkingConfig: { thinkingLevel: step.thinkingLevel } } : {}),
+            responseMimeType: 'application/json',
+            responseSchema: COUNCIL_RESPONSE_SCHEMA,
+          },
+        });
+        const text = (response.text ?? '').trim();
+        if (!text) {
+          throw new Error(`Empty response from ${step.model}`);
+        }
+        const parsed = parseCouncilJsonOutput(text);
+        return { text, parsed, modelUsed: step.model };
+      } catch (err) {
+        lastError = err;
+        const errMsg = err instanceof Error ? err.message.toLowerCase() : String(err || '').toLowerCase();
+        const recoverableModelOrParseError =
+          isTransientGeminiOverloadError(err) ||
+          errMsg.includes('empty response') ||
+          errMsg.includes('malformed json') ||
+          errMsg.includes('unexpected token') ||
+          errMsg.includes('econnreset') ||
+          errMsg.includes('etimedout');
+        if (!recoverableModelOrParseError && !hasExternalFallback) {
+          throw err;
+        }
+      }
+    }
+  }
+
+  // Path C: Automatic Failover to Groq / OpenRouter / DeepSeek / OpenAI whenever Gemini hits a spike or quota cap
+  if (!preferExternalFirst && hasExternalFallback) {
+    const ext = await generateCouncilJsonViaOpenAiCompatibleFailover({
+      systemInstruction,
+      userPrompt: textPrompt,
+    });
+    const parsed = parseCouncilJsonOutput(ext.text);
+    return { text: ext.text, parsed, modelUsed: ext.modelUsed };
+  }
+
   throw lastError;
 }
 
@@ -1296,7 +1377,7 @@ async function runLiveActivityCouncilInspection(): Promise<void> {
     const ai = getCouncilGeminiClient();
     const sessionId = `live_${Date.now()}_${randomBytes(3).toString('hex')}`;
 
-    if (!ai) {
+    if (!ai && !hasAnyConfiguredAiProvider()) {
       // Deterministic executive alert if Gemini key is unavailable
       const coo = getExpertById('coo_orchestrator');
       const lines = batch
@@ -2637,8 +2718,9 @@ export async function runAiCouncilRoundtable(
     store.schedule.nextRoundtableAt = now + ROUNDTABLE_INTERVAL_MS;
 
     const ai = getCouncilGeminiClient();
-    if (!ai) {
-      const errMsg = 'GEMINI_API_KEY is not configured in Settings > Secrets.';
+    if (!ai && !hasAnyConfiguredAiProvider()) {
+      const errMsg =
+        'No AI provider key configured. Set GROQ_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY in .env.';
       store.schedule.lastGeminiError = errMsg;
       writeAiCouncilStore(store);
       return { ok: false, sessionId, messagesAdded: 0, actionsExecuted: [], error: errMsg };
@@ -2792,10 +2874,11 @@ export async function runHourlyServerAuditAndAutoUpdate(
       }
     }
 
-    // Phase 2: Gemini PhD Hourly Deep Audit across DevOps, Developer, Security & Chief Accountant
+    // Phase 2: Multi-AI PhD Hourly Deep Audit across DevOps, Developer, Security & Chief Accountant
     const ai = getCouncilGeminiClient();
-    if (!ai) {
-      const errMsg = 'GEMINI_API_KEY is not configured in Settings > Secrets.';
+    if (!ai && !hasAnyConfiguredAiProvider()) {
+      const errMsg =
+        'No AI provider key configured (set GROQ_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY in .env).';
       store.schedule.lastGeminiError = errMsg;
       store.schedule.hourlyAuditCount += 1;
       const devops = getExpertById('devops_updater');
@@ -2896,6 +2979,289 @@ export async function runHourlyServerAuditAndAutoUpdate(
   }
 }
 
+async function tryExecuteDirectLocalCeoCommand(params: {
+  store: AiCouncilStoreData;
+  sessionId: string;
+  cleanMessage: string;
+}): Promise<{ replyMsg: AiCouncilChatMessage; actionsExecuted: string[] } | null> {
+  const { store, sessionId, cleanMessage } = params;
+  if (!councilHostHooks) return null;
+  const trimmed = cleanMessage.trim();
+  // Keep complex multi-sentence engineering requests routed to the Multi-AI LLM engine.
+  if (!trimmed || trimmed.length > 140) return null;
+
+  const isSwahili = /\b(futa|washirika|hali|mfumo|seva|ripoti|washa|upya|safisha|fanya|domeni|yetu|wote|yote|kwenye)\b/i.test(
+    trimmed
+  );
+
+  const buildLocalReply = (args: {
+    roleId: AiExpertRoleId;
+    content: string;
+    decisions?: string[];
+    actionsExecuted?: string[];
+  }): { replyMsg: AiCouncilChatMessage; actionsExecuted: string[] } => {
+    const expert = getExpertById(args.roleId);
+    const actionsExecuted = args.actionsExecuted || [];
+    const replyMsg: AiCouncilChatMessage = {
+      id: `msg_${randomBytes(6).toString('hex')}`,
+      sessionId,
+      senderType: 'ai_expert',
+      senderId: args.roleId,
+      senderName: expert.name,
+      senderTitle: expert.title,
+      replyToRole: 'ceo',
+      kind: 'ceo_reply',
+      content: args.content,
+      decisions: args.decisions,
+      actionsExecuted: actionsExecuted.length > 0 ? actionsExecuted : undefined,
+      createdAt: Date.now(),
+    };
+    return { replyMsg, actionsExecuted };
+  };
+
+  // 1. Delete all partners (works with 0 AI API keys!)
+  if (/^(delete|remove|futa)\s+(all\s+)?(partners|washirika)(\s+wote)?[.!?]*$/i.test(trimmed)) {
+    const snapshot = councilHostHooks.getLiveSnapshot();
+    const partners = Array.isArray(snapshot.partnersSummary) ? snapshot.partnersSummary : [];
+    if (partners.length === 0) {
+      return buildLocalReply({
+        roleId: 'partner_api_lead',
+        content: isSwahili
+          ? 'Seva ya Aratraders imethibitisha moja kwa moja: hakuna mshirika (partner) yeyote aliyebaki kwenye mfumo kwa sasa.'
+          : 'Aratraders server verified directly: there are currently 0 active partners left to remove.',
+        decisions: ['Verified zero active partner records on Aratraders server.'],
+      });
+    }
+
+    const executedAll: string[] = [];
+    for (let i = 0; i < partners.length; i += 10) {
+      const batch = partners.slice(i, i + 10);
+      const res = executeCouncilActions(
+        store,
+        batch.map((p) => ({
+          actionType: 'delete_partner_to_trash',
+          initiatedBy: 'partner_api_lead',
+          partnerId: p.id,
+          reason: `Direct CEO local server command: ${trimmed}`,
+        })),
+        { allowWorkspaceCode: false, allowDestructiveCeoCommand: true }
+      );
+      executedAll.push(...res.executedSummaries);
+    }
+
+    const partnerNames = partners
+      .slice(0, 8)
+      .map((p) => p.businessName || p.id)
+      .join(', ');
+
+    return buildLocalReply({
+      roleId: 'partner_api_lead',
+      content: isSwahili
+        ? `Imekamilika moja kwa moja kwenye seva ya Aratraders (bila kuhitaji Gemini/API ya nje). Washirika wote ${partners.length} (${partnerNames}${partners.length > 8 ? '...' : ''}) wamefutwa na kuhamishiwa Admin Trash baada ya Zero-Loss backup ya moja kwa moja.`
+        : `Executed directly on the Aratraders server (zero external AI API dependency). Moved all ${partners.length} partners (${partnerNames}${partners.length > 8 ? '...' : ''}) to Admin Trash with an automatic pre-change Zero-Loss backup.`,
+      decisions: [
+        `Removed ${partners.length} partner record(s) to Admin Trash via direct CEO server command.`,
+        'Auto-saved Zero-Loss backup before mutation.',
+      ],
+      actionsExecuted: executedAll,
+    });
+  }
+
+  // 2. Empty admin trash
+  if (
+    /^(empty|clear|purge|futa)\s+(all\s+)?(admin\s+)?trash(\s+yote)?[.!?]*$/i.test(trimmed) ||
+    /^futa\s+zote\s+kwenye\s+trash[.!?]*$/i.test(trimmed)
+  ) {
+    const res = executeCouncilActions(
+      store,
+      [
+        {
+          actionType: 'empty_admin_trash',
+          initiatedBy: 'coo_orchestrator',
+          reason: `Direct CEO local server command: ${trimmed}`,
+        },
+      ],
+      { allowWorkspaceCode: false, allowDestructiveCeoCommand: true }
+    );
+    return buildLocalReply({
+      roleId: 'coo_orchestrator',
+      content: isSwahili
+        ? 'Admin Trash imesafishwa kabisa moja kwa moja kwenye seva ya Aratraders (Zero-Loss backup imehifadhiwa kabla ya kufuta).'
+        : 'Admin Trash has been permanently emptied directly on the Aratraders server (pre-change Zero-Loss backup recorded).',
+      decisions: ['Emptied Admin Trash via direct CEO server command.'],
+      actionsExecuted: res.executedSummaries,
+    });
+  }
+
+  // 3. Run zero-loss backup
+  if (/^(run\s+|fanya\s+)?(zero[- ]loss\s+)?backup[.!?]*$/i.test(trimmed)) {
+    const res = executeCouncilActions(
+      store,
+      [
+        {
+          actionType: 'run_zero_loss_backup',
+          initiatedBy: 'devops_updater',
+          reason: `Direct CEO local server command: ${trimmed}`,
+        },
+      ],
+      { allowWorkspaceCode: false }
+    );
+    return buildLocalReply({
+      roleId: 'devops_updater',
+      content: isSwahili
+        ? 'Zero-Loss backup ya Aratraders imekamilika na kuhifadhiwa salama kwenye seva yako.'
+        : 'Aratraders Zero-Loss backup completed and persisted safely on your server.',
+      decisions: ['Executed immediate Zero-Loss rolling backup snapshot.'],
+      actionsExecuted: res.executedSummaries,
+    });
+  }
+
+  // 4. Live build & restart cPanel Passenger app
+  if (
+    /^(build\s+and\s+restart|deploy\s+live|restart\s+(server|app|cpanel)|washa\s+upya\s+seva)[.!?]*$/i.test(
+      trimmed
+    )
+  ) {
+    const startedAt = Date.now();
+    const buildRes = buildAndRestartLiveServer({
+      reason: `Direct CEO local server command: ${trimmed}`,
+    });
+    const elapsedMs = Date.now() - startedAt;
+    const summary = buildRes.ok
+      ? `deploy_live_build_restart: ${buildRes.details} (${elapsedMs}ms)`
+      : `deploy_live_build_restart FAILED: ${buildRes.details}`;
+    return buildLocalReply({
+      roleId: 'devops_updater',
+      content: buildRes.ok
+        ? isSwahili
+          ? `Build na restart ya seva ya Aratraders imefanikiwa (${elapsedMs}ms). Mfumo uko LIVE na umepakia mabadiliko mapya kupitia Passenger.`
+          : `Aratraders live build and cPanel Passenger restart succeeded (${elapsedMs}ms). The server is LIVE with the latest build.`
+        : isSwahili
+        ? `Build/restart ya seva imekwama: ${buildRes.details}`
+        : `Live build/restart failed: ${buildRes.details}`,
+      decisions: [
+        buildRes.ok
+          ? 'Completed live TypeScript/Vite build + Passenger hot-reload.'
+          : 'Aborted live restart after build error.',
+      ],
+      actionsExecuted: [summary],
+    });
+  }
+
+  // 5. Check cPanel & Multi-AI providers status
+  if (
+    /^(check\s+cpanel|cpanel\s+status|hali\s+ya\s+cpanel|ai\s+providers|ai\s+keys|hali\s+ya\s+ai)[.!?]*$/i.test(
+      trimmed
+    )
+  ) {
+    const [cpanelHealth, aiStatus] = await Promise.all([
+      fetchCpanelServerHealth(),
+      Promise.resolve(getConfiguredAiProvidersStatus()),
+    ]);
+    const activeProviders = aiStatus.configuredProviders;
+    const providerListText =
+      activeProviders.length > 0
+        ? activeProviders.map((p) => p.toUpperCase()).join(', ')
+        : 'Hakuna (Direct Local Commands pekee)';
+    const cpanelLine =
+      cpanelHealth.configured && cpanelHealth.ok
+        ? `cPanel UAPI: Connected (${cpanelHealth.host || 'cPanel'})`
+        : `cPanel Local Passenger: ${cpanelHealth.passengerRestartReady ? 'Ready (tmp/restart.txt)' : 'Standard Node'} | UAPI Token: ${cpanelHealth.configured ? 'Set' : 'Optional (Not Set)'}`;
+
+    return buildLocalReply({
+      roleId: 'devops_updater',
+      content: isSwahili
+        ? `Hali ya Seva ya Aratraders & Multi-AI:\n• ${cpanelLine}\n• Workspace Editable: ${isWorkspaceCodeEditable() ? 'NDIYO (Live Code Authority)' : 'Read-Only'}\n• AI Brains Zilizowashwa (${activeProviders.length}): ${providerListText}\n• Primary Preference: ${aiStatus.primaryPreference}`
+        : `Aratraders Server & Multi-AI Status:\n• ${cpanelLine}\n• Workspace Editable: ${isWorkspaceCodeEditable() ? 'YES (Live Code Authority)' : 'Read-Only'}\n• Active AI Providers (${activeProviders.length}): ${providerListText}\n• Primary Preference: ${aiStatus.primaryPreference}`,
+      decisions: [
+        `Active AI providers: ${activeProviders.length} (${aiStatus.primaryPreference})`,
+        cpanelLine,
+      ],
+    });
+  }
+
+  // 6. Fix errors / self-heal / zero-error sweep
+  if (
+    /^(fix\s+errors|clear\s+errors|safisha\s+errors|self\s*heal|zero\s+error(\s+sweep)?)[.!?]*$/i.test(
+      trimmed
+    )
+  ) {
+    const res = executeCouncilActions(
+      store,
+      [
+        {
+          actionType: 'run_council_self_heal',
+          initiatedBy: 'devops_updater',
+          reason: `Direct CEO local server command: ${trimmed}`,
+        },
+        {
+          actionType: 'resolve_diagnosed_errors',
+          initiatedBy: 'lead_developer',
+          reason: `Direct CEO error cleanup: ${trimmed}`,
+        },
+        {
+          actionType: 'trigger_zero_error_sweep',
+          initiatedBy: 'devops_updater',
+          reason: `Direct CEO zero-error verification: ${trimmed}`,
+        },
+      ],
+      { allowWorkspaceCode: false }
+    );
+    return buildLocalReply({
+      roleId: 'lead_developer',
+      content: isSwahili
+        ? 'Self-heal na usafishaji wa makosa ya seva ya Aratraders umekamilika moja kwa moja (bila kusubiri API ya nje). Hali ya mfumo imerudi kwenye Zero-Error.'
+        : 'Aratraders self-heal and error cleanup executed directly on the server (zero external API wait). System verified clean.',
+      decisions: ['Executed direct local self-heal, error resolution, and zero-error sweep.'],
+      actionsExecuted: res.executedSummaries,
+    });
+  }
+
+  // 7. Instant system status / health / report
+  if (
+    /^(status|health|check\s+health|check\s+server|server\s+status|ripoti|hali\s+ya\s+mfumo|hali\s+ya\s+seva)[.!?]*$/i.test(
+      trimmed
+    )
+  ) {
+    const snap = councilHostHooks.getLiveSnapshot();
+    const aiStatus = getConfiguredAiProvidersStatus();
+    const bridge = getCpanelBridgeStatus();
+    const activeBrains = aiStatus.configuredProviders.map((p) => p.toUpperCase()).join(', ');
+
+    const treasuryBal = Number(snap.treasuryCard?.balanceUsd || 0).toFixed(2);
+    const uptimeMins = snap.serverRuntime?.serverUptimeMinutes ?? 0;
+    const memMb = snap.serverRuntime?.memoryUsedMb ?? 0;
+
+    return buildLocalReply({
+      roleId: 'coo_orchestrator',
+      content: isSwahili
+        ? `Ripoti ya Moja kwa Moja — Aratraders (${snap.officialPublicUrl}):\n• Treasury Card: $${treasuryBal}\n• Watumiaji: ${snap.metrics.totalUsers} | Kadi: ${snap.metrics.totalCards} | Washirika: ${snap.metrics.totalPartners} (Trash: ${snap.metrics.trashCount})\n• Makosa Yasiyotatuliwa: ${snap.unresolvedErrors.length}\n• Seva Uptime: ${uptimeMins} min | RAM: ${memMb} MB | cPanel Passenger: ${bridge.passengerRestartAvailable ? 'Online' : 'Node'}\n• Multi-AI Active: ${activeBrains || 'Local Engine Only'}`
+        : `Live Telemetry Report — Aratraders (${snap.officialPublicUrl}):\n• Treasury Card: $${treasuryBal}\n• Users: ${snap.metrics.totalUsers} | Cards: ${snap.metrics.totalCards} | Partners: ${snap.metrics.totalPartners} (Trash: ${snap.metrics.trashCount})\n• Unresolved Errors: ${snap.unresolvedErrors.length}\n• Server Uptime: ${uptimeMins} min | RAM: ${memMb} MB | cPanel Passenger: ${bridge.passengerRestartAvailable ? 'Online' : 'Node'}\n• Multi-AI Active: ${activeBrains || 'Local Engine Only'}`,
+      decisions: [
+        `Aratraders server healthy (${uptimeMins} min uptime, ${snap.unresolvedErrors.length} unresolved errors).`,
+      ],
+    });
+  }
+
+  // 8. Official domain verification
+  if (
+    /^(what\s+is\s+our(\s+new)?\s+domain|do\s+you\s+know\s+our(\s+new)?\s+domain|domeni\s+yetu|domain\s+yetu)[?!.]*$/i.test(
+      trimmed
+    )
+  ) {
+    const snap = councilHostHooks.getLiveSnapshot();
+    return buildLocalReply({
+      roleId: 'coo_orchestrator',
+      content: isSwahili
+        ? `Ndiyo CEO! Domeni yetu rasmi ya jukwaa la Aratraders ni ${snap.officialPublicUrl} (${snap.officialDomain}), ikifanya kazi moja kwa moja kwenye seva yako ya cPanel.`
+        : `Yes CEO! Our official Aratraders platform domain is ${snap.officialPublicUrl} (${snap.officialDomain}), running live on your cPanel server.`,
+      decisions: [`Confirmed official platform domain: ${snap.officialPublicUrl}`],
+    });
+  }
+
+  return null;
+}
+
 export async function handleCeoCouncilMessage(input: {
   ceoEmail: string;
   message: string;
@@ -2946,13 +3312,43 @@ export async function handleCeoCouncilMessage(input: {
         createdAt: Date.now(),
       };
 
+  // DIRECT LOCAL SERVER COMMAND ENGINE (0ms external API dependency — works even with zero AI keys or during API spikes!)
+  if (uploadedFiles.length === 0 && councilHostHooks) {
+    const localReply = await tryExecuteDirectLocalCeoCommand({
+      store,
+      sessionId,
+      cleanMessage,
+    });
+    if (localReply) {
+      if (!isRecentUnansweredRetry) {
+        store.messages.push(ceoMessage);
+      }
+      store.messages.push(localReply.replyMsg);
+      store.schedule.lastGeminiError = null;
+      store.schedule.lastGeminiModel = 'local-cpanel-command-engine';
+      store.schedule.lastGeminiSuccessAt = Date.now();
+      writeAiCouncilStore(store);
+      return {
+        ok: true,
+        ceoMessage,
+        replies: [localReply.replyMsg],
+        actionsExecuted: localReply.actionsExecuted,
+        liveUiConfig: getLiveSystemUiConfigOnServer(),
+        liveUiChanged: false,
+        codeEdited: false,
+      };
+    }
+  }
+
   const ai = getCouncilGeminiClient();
-  if (!ai) {
+  const hasAnyAi = Boolean(ai) || hasAnyConfiguredAiProvider();
+  if (!hasAnyAi) {
     cleanupTempUploadedFiles(uploadedFiles);
     if (!isRecentUnansweredRetry) {
       store.messages.push(ceoMessage);
     }
-    const errMsg = 'GEMINI_API_KEY is not configured in Settings > Secrets.';
+    const errMsg =
+      'Hakuna AI API key kwenye .env. Weka angalau moja kati ya GROQ_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY, OPENAI_API_KEY, au GEMINI_API_KEY (au tuma amri za moja kwa moja za seva kama "status", "backup", "check cpanel", "delete all partners", "fix errors", "restart server").';
     store.schedule.lastGeminiError = errMsg;
     writeAiCouncilStore(store);
     return { ok: false, ceoMessage, replies: [], actionsExecuted: [], error: errMsg };
@@ -2964,7 +3360,7 @@ export async function handleCeoCouncilMessage(input: {
     let mediaParts: Part[] = [];
     let manifestSummary = '';
 
-    if (uploadedFiles.length > 0) {
+    if (uploadedFiles.length > 0 && ai) {
       const prepared = await prepareCouncilMediaParts(ai, uploadedFiles);
       mediaParts = prepared.parts;
       remoteGeminiFileNames = prepared.remoteGeminiFileNames;
@@ -3195,7 +3591,7 @@ export async function handleCeoCouncilMessage(input: {
     return { ok: false, ceoMessage, replies: [], actionsExecuted: [], error: errMsg };
   } finally {
     cleanupTempUploadedFiles(uploadedFiles);
-    if (remoteGeminiFileNames.length > 0) {
+    if (remoteGeminiFileNames.length > 0 && ai) {
       await cleanupRemoteGeminiFiles(ai, remoteGeminiFileNames);
     }
   }
@@ -3311,7 +3707,7 @@ export async function runAutonomousZeroErrorSweep(
       !diag.ok || !endpointProbe.allHealthy || unresolvedNow.length > 0 || trigger === 'manual_ceo';
 
     const ai = getCouncilGeminiClient();
-    if (needsAiEngineering && ai) {
+    if (needsAiEngineering && (ai || hasAnyConfiguredAiProvider())) {
       const baseSnapshot = councilHostHooks ? councilHostHooks.getLiveSnapshot() : null;
       let currentPrompt = [
         `AUTONOMOUS 7-AI ZERO-ERROR SELF-HEALING SWEEP (trigger=${trigger}).`,

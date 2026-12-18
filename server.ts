@@ -67,6 +67,7 @@ import {
   fetchCpanelServerHealth,
   getCpanelBridgeStatus,
 } from './server/cpanelBridge.ts';
+import { getConfiguredAiProvidersStatus } from './server/multiAiProvider.ts';
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -21507,6 +21508,7 @@ app.get('/api/admin/cpanel/status', async (req, res) => {
     brand: 'Aratraders',
     domain: 'aratraders.space',
     workspaceEditable: isWorkspaceCodeEditable(),
+    aiProviders: getConfiguredAiProvidersStatus(),
     cpanel: health,
   });
 });
