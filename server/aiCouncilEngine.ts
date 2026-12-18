@@ -503,6 +503,7 @@ export interface AiCouncilStoreData {
     zeroErrorSweepCount?: number;
     selfHealRecoveriesCount?: number;
     systemZeroErrorOnline?: boolean;
+    autoReportsPaused?: boolean;
   };
 }
 
@@ -1379,6 +1380,9 @@ async function runLiveActivityCouncilInspection(): Promise<void> {
 
   try {
     const store = readAiCouncilStore();
+    if (isAutoReportsPaused(store)) {
+      return;
+    }
     const ai = getCouncilGeminiClient();
     const sessionId = `live_${Date.now()}_${randomBytes(3).toString('hex')}`;
 
@@ -2718,6 +2722,14 @@ export async function runAiCouncilRoundtable(
   roundtableStartedAt = Date.now();
   try {
     const store = readAiCouncilStore();
+    if (trigger !== 'manual_ceo' && isAutoReportsPaused(store)) {
+      return {
+        ok: true,
+        sessionId,
+        messagesAdded: 0,
+        actionsExecuted: ['Auto-reports paused by CEO command (skipped scheduled 10m roundtable).'],
+      };
+    }
     const now = Date.now();
     store.schedule.lastRoundtableAt = now;
     store.schedule.nextRoundtableAt = now + ROUNDTABLE_INTERVAL_MS;
@@ -2844,6 +2856,14 @@ export async function runHourlyServerAuditAndAutoUpdate(
   hourlyAuditStartedAt = Date.now();
   try {
     const store = readAiCouncilStore();
+    if (trigger !== 'manual_ceo' && isAutoReportsPaused(store)) {
+      return {
+        ok: true,
+        sessionId,
+        deterministicActions: ['Auto-reports paused by CEO command (skipped scheduled 1h audit).'],
+        aiActions: [],
+      };
+    }
     const now = Date.now();
     store.schedule.lastHourlyAuditAt = now;
     store.schedule.nextHourlyAuditAt = now + HOURLY_AUDIT_INTERVAL_MS;
@@ -3237,11 +3257,13 @@ async function tryExecuteDirectLocalCeoCommand(params: {
     const uptimeMins = snap.serverRuntime?.serverUptimeMinutes ?? 0;
     const memMb = snap.serverRuntime?.memoryUsedMb ?? 0;
 
+    const autoPaused = isAutoReportsPaused(store);
+
     return buildLocalReply({
       roleId: 'coo_orchestrator',
       content: isSwahili
-        ? `Ripoti ya Moja kwa Moja — Aratraders (${snap.officialPublicUrl}):\n• Treasury Card: $${treasuryBal}\n• Watumiaji: ${snap.metrics.totalUsers} | Kadi: ${snap.metrics.totalCards} | Washirika: ${snap.metrics.totalPartners} (Trash: ${snap.metrics.trashCount})\n• Makosa Yasiyotatuliwa: ${snap.unresolvedErrors.length}\n• Seva Uptime: ${uptimeMins} min | RAM: ${memMb} MB | cPanel Passenger: ${bridge.passengerRestartAvailable ? 'Online' : 'Node'}\n• Multi-AI Active: ${activeBrains || 'Local Engine Only'}`
-        : `Live Telemetry Report — Aratraders (${snap.officialPublicUrl}):\n• Treasury Card: $${treasuryBal}\n• Users: ${snap.metrics.totalUsers} | Cards: ${snap.metrics.totalCards} | Partners: ${snap.metrics.totalPartners} (Trash: ${snap.metrics.trashCount})\n• Unresolved Errors: ${snap.unresolvedErrors.length}\n• Server Uptime: ${uptimeMins} min | RAM: ${memMb} MB | cPanel Passenger: ${bridge.passengerRestartAvailable ? 'Online' : 'Node'}\n• Multi-AI Active: ${activeBrains || 'Local Engine Only'}`,
+        ? `Ripoti ya Moja kwa Moja — Aratraders (${snap.officialPublicUrl}):\n• Treasury Card: $${treasuryBal}\n• Watumiaji: ${snap.metrics.totalUsers} | Kadi: ${snap.metrics.totalCards} | Washirika: ${snap.metrics.totalPartners} (Trash: ${snap.metrics.trashCount})\n• Makosa Yasiyotatuliwa: ${snap.unresolvedErrors.length}\n• Seva Uptime: ${uptimeMins} min | RAM: ${memMb} MB | cPanel Passenger: ${bridge.passengerRestartAvailable ? 'Online' : 'Node'}\n• Taarifa za Kiotomatiki (10m/1h): ${autoPaused ? 'ZIMESITISHWA (PAUSED)' : 'ZINAFANYA KAZI (ACTIVE)'}\n• Multi-AI Active: ${activeBrains || 'Local Engine Only'}`
+        : `Live Telemetry Report — Aratraders (${snap.officialPublicUrl}):\n• Treasury Card: $${treasuryBal}\n• Users: ${snap.metrics.totalUsers} | Cards: ${snap.metrics.totalCards} | Partners: ${snap.metrics.totalPartners} (Trash: ${snap.metrics.trashCount})\n• Unresolved Errors: ${snap.unresolvedErrors.length}\n• Server Uptime: ${uptimeMins} min | RAM: ${memMb} MB | cPanel Passenger: ${bridge.passengerRestartAvailable ? 'Online' : 'Node'}\n• Auto Reports (10m/1h): ${autoPaused ? 'PAUSED' : 'ACTIVE'}\n• Multi-AI Active: ${activeBrains || 'Local Engine Only'}`,
       decisions: [
         `Aratraders server healthy (${uptimeMins} min uptime, ${snap.unresolvedErrors.length} unresolved errors).`,
       ],
@@ -3261,6 +3283,43 @@ async function tryExecuteDirectLocalCeoCommand(params: {
         ? `Ndiyo CEO! Domeni yetu rasmi ya jukwaa la Aratraders ni ${snap.officialPublicUrl} (${snap.officialDomain}), ikifanya kazi moja kwa moja kwenye seva yako ya cPanel.`
         : `Yes CEO! Our official Aratraders platform domain is ${snap.officialPublicUrl} (${snap.officialDomain}), running live on your cPanel server.`,
       decisions: [`Confirmed official platform domain: ${snap.officialPublicUrl}`],
+    });
+  }
+
+  // 9. Pause / Stop 10-minute & 1-hour automatic reports & refreshes
+  if (
+    /^(pause|stop|mute|disable|sitisha|zima|simamisha)\s+(all\s+)?(auto\s+)?(reports?|updates?|refresh(es)?|roundtables?|taarifa|ripoti|10m|1h)(\s+(zote|10m|1h|za\s+dakika\s+10.*))?[.!?]*$/i.test(
+      trimmed
+    ) ||
+    /(sitisha|zima|simamisha).*(dakika\s*10|lisaa|saa\s*1|taarifa|refresh)/i.test(trimmed) ||
+    /(pause|stop|disable).*(10\s*min|1\s*hour|hourly|auto[- ]?report|auto[- ]?refresh)/i.test(trimmed)
+  ) {
+    store.schedule.autoReportsPaused = true;
+    return buildLocalReply({
+      roleId: 'coo_orchestrator',
+      content: isSwahili
+        ? 'Sawa CEO! Taarifa na refresh zote za kiotomatiki za AI 7 (kila dakika 10, kila saa 1, na taarifa za moja kwa moja) **ZIMESITISHWA rasmi** na kuhifadhiwa kwenye seva. AI 7 watafanya kazi tu pale utakapowatuma ujumbe au amri wewe mwenyewe. Ukitaka kuziwasha tena baadaye, tuma: **`resume reports`** au **`washa taarifa`**.'
+        : 'Confirmed CEO! All AI 7 scheduled automatic reports & refreshes (every 10 minutes, every 1 hour, and background live alerts) are now **PAUSED** and persisted on the server. AI 7 will only respond when you message them directly. To re-enable anytime, send: **`resume reports`**.',
+      decisions: ['Paused scheduled 10-minute roundtable, 1-hour audit, and automatic background reports.'],
+      actionsExecuted: ['set_auto_reports_paused: true (10m & 1h automatic reports suspended)'],
+    });
+  }
+
+  // 10. Resume / Start 10-minute & 1-hour automatic reports
+  if (
+    /^(resume|start|unmute|enable|washa|endelea|anzisha)\s+(all\s+)?(auto\s+)?(reports?|updates?|refresh(es)?|roundtables?|taarifa|ripoti)(\s+(zote|10m|1h))?[.!?]*$/i.test(
+      trimmed
+    ) ||
+    /(washa|anzisha|endelea).*(dakika\s*10|lisaa|saa\s*1|taarifa|refresh)/i.test(trimmed)
+  ) {
+    store.schedule.autoReportsPaused = false;
+    return buildLocalReply({
+      roleId: 'coo_orchestrator',
+      content: isSwahili
+        ? 'Sawa CEO! Taarifa za kiotomatiki za AI 7 (kila dakika 10 na kila saa 1) **ZIMEWASHWA tena**.'
+        : 'Confirmed CEO! AI 7 scheduled automatic reports (every 10 minutes and every 1 hour) are now **ACTIVE** again.',
+      decisions: ['Resumed scheduled 10-minute roundtable and 1-hour audit reports.'],
+      actionsExecuted: ['set_auto_reports_paused: false (10m & 1h automatic reports active)'],
     });
   }
 
@@ -3887,16 +3946,27 @@ export async function runAutonomousZeroErrorSweep(
   }
 }
 
+function isAutoReportsPaused(store?: AiCouncilStoreData): boolean {
+  const envPaused = String(process.env.AI_AUTO_REPORTS_PAUSED || '').trim().toLowerCase();
+  if (envPaused === 'true' || envPaused === '1' || envPaused === 'yes') {
+    return true;
+  }
+  const activeStore = store || readAiCouncilStore();
+  return Boolean(activeStore.schedule?.autoReportsPaused);
+}
+
 export function startAiCouncilSchedulers(): void {
   // Initial silent self-healing & zero-error verification shortly after server boot
   const selfHealBootTimer = setTimeout(() => {
+    if (isAutoReportsPaused()) return;
     void runAutonomousZeroErrorSweep('startup');
   }, 8_000);
   selfHealBootTimer.unref();
 
-  // Initial brief startup roundtable after boot (only if no messages in last 10 min)
+  // Initial brief startup roundtable after boot (only if no messages in last 10 min and not paused)
   const bootTimer = setTimeout(() => {
     const store = readAiCouncilStore();
+    if (isAutoReportsPaused(store)) return;
     const now = Date.now();
     if (now - store.schedule.lastRoundtableAt >= ROUNDTABLE_INTERVAL_MS) {
       void runAiCouncilRoundtable('startup');
@@ -3904,16 +3974,20 @@ export function startAiCouncilSchedulers(): void {
   }, 22_000);
   bootTimer.unref();
 
-  // 24/7 10-minute Autonomous Executive Council Roundtable (runs even when CEO is offline)
+  // 24/7 10-minute Autonomous Executive Council Roundtable (respects CEO pause command)
   const roundtableTimer = setInterval(() => {
+    if (isAutoReportsPaused()) return;
     void runAiCouncilRoundtable('scheduled_10m');
   }, ROUNDTABLE_INTERVAL_MS);
   roundtableTimer.unref();
 
-  // 24/7 1-hour Autonomous Server Audit, Self-Healing & Zero-Loss Auto-Update
+  // 24/7 1-hour Autonomous Server Audit, Self-Healing & Zero-Loss Auto-Update (respects CEO pause command)
   const hourlyTimer = setInterval(() => {
+    if (isAutoReportsPaused()) return;
     void runHourlyServerAuditAndAutoUpdate('scheduled_1h').finally(() => {
-      void runAutonomousZeroErrorSweep('scheduled_1h');
+      if (!isAutoReportsPaused()) {
+        void runAutonomousZeroErrorSweep('scheduled_1h');
+      }
     });
   }, HOURLY_AUDIT_INTERVAL_MS);
   hourlyTimer.unref();
