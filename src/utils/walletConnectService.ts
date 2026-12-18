@@ -108,8 +108,8 @@ export async function initWalletKitClient(projectId: string): Promise<WalletKitI
     const kit = await WalletKit.init({
       core,
       metadata: {
-        name: 'SafeWallet',
-        description: 'Multi-Chain Self-Custody Web3 & SW88 Crypto Wallet',
+        name: 'Aratraders',
+        description: 'Aratraders Institutional AI Trading, Multi-Chain Wallet & SW88 Cards',
         url: appOrigin,
         icons: [`${appOrigin}/favicon.ico`],
       },

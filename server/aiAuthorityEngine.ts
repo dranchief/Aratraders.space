@@ -3,6 +3,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { triggerPassengerRestart } from './cpanelBridge.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const WORKSPACE_ROOT = path.resolve(__dirname, '..');
@@ -150,11 +151,11 @@ export const DEFAULT_SERVER_VISUAL_EFFECTS: LiveVisualEffectsRecord = {
 export const DEFAULT_SERVER_LIVE_UI_CONFIG: LiveSystemUiConfigRecord = {
   configId: 'live_ui_config',
   version: 1,
-  brandName: 'SafeWallet',
-  tagline: 'Global Multi-Chain Crypto Wallet & SW88 USD Card',
-  heroTitle: 'Sovereign Treasury',
+  brandName: 'Aratraders',
+  tagline: 'Institutional AI Trading, Multi-Chain Wallet & SW88 Cards',
+  heroTitle: 'Aratraders Treasury',
   heroSubtitle:
-    'Self-custody multi-chain crypto assets, real-funds SW88 USD Cards & global settlement.',
+    'Autonomous MT4/MT5 & On-Chain AI Trading, multi-chain crypto assets & SW88 USD Cards.',
   accentColorHex: '#D4AF37',
   secondaryColorHex: '#7C3AED',
   backgroundHex: '#06050B',
@@ -164,12 +165,12 @@ export const DEFAULT_SERVER_LIVE_UI_CONFIG: LiveSystemUiConfigRecord = {
   announcementTone: 'gold',
   maintenanceMode: false,
   maintenanceMessage:
-    'SafeWallet is performing a brief scheduled upgrade. Your funds and keys remain 100% safe.',
-  seoTitle: 'SafeWallet — Multi-Chain Crypto Wallet & SW88 USD Card',
+    'Aratraders is performing a brief scheduled upgrade. Your funds and keys remain 100% safe.',
+  seoTitle: 'Aratraders — Institutional AI Trading, Multi-Chain Wallet & SW88 Card',
   seoDescription:
-    'SafeWallet is a global self-custody multi-chain crypto wallet with real-funds SW88 USD Cards, instant transfers, DEX swap, staking, and Partner Settlement API.',
+    'Aratraders is a global institutional AI trading platform (MT4/MT5 & On-Chain Bots), self-custody multi-chain crypto wallet, SW88 USD Cards, DEX swap, and Partner Settlement API.',
   seoKeywords:
-    'SafeWallet, Safe Wallet, SafeWallet crypto wallet, SW88 USD card, multi-chain crypto wallet, self-custody wallet, Ethereum wallet, BSC wallet, Solana wallet, USDT card, AHRAXHY QUANT AI, aratraders.space',
+    'Aratraders, aratraders.space, AI trading bots, MT4 MT5 Expert Advisor, AHRAXHY QUANT AI, SW88 USD card, multi-chain crypto wallet, self-custody wallet, Ethereum wallet, BSC wallet, Solana wallet, USDT card',
   hiddenTabs: [],
   cardsEnabled: true,
   swapEnabled: true,
@@ -789,11 +790,12 @@ function normalizeAndValidateWorkspacePath(
 }
 
 export function isWorkspaceCodeEditable(): boolean {
-  // Only block in true production deployments (AI Studio Dev Preview also runs on Cloud Run with K_SERVICE set,
-  // but runs NODE_ENV='development' with a writable workspace and live Vite compilation).
-  if (process.env.NODE_ENV === 'production') {
+  // Explicit kill-switch if an operator wants read-only source code in production
+  if (String(process.env.ALLOW_LIVE_SELF_EDIT || '').toLowerCase() === 'false') {
     return false;
   }
+  // Allow live self-editing whenever the workspace src/ directory is writable on disk
+  // (works both in Dev Preview and on self-hosted cPanel/VPS Node.js servers like aratraders.space).
   try {
     fs.accessSync(path.join(WORKSPACE_ROOT, 'src'), fs.constants.W_OK);
     return true;
@@ -1035,7 +1037,107 @@ export function editWorkspaceSourceFile(params: {
     ok: true,
     backupId,
     relativePath: check.relativePath,
-    details: `Updated "${check.relativePath}" cleanly (TypeScript verified, backup=${backupId}). Changes are live in Dev and ready for Publish/Deploy.`,
+    details: `Updated "${check.relativePath}" cleanly (TypeScript verified, backup=${backupId}). Ready for live build & auto-restart.`,
+  };
+}
+
+export interface LiveBuildAndRestartResult {
+  ok: boolean;
+  typeCheckOk: boolean;
+  buildOk: boolean;
+  restarted: boolean;
+  rolledBackIds: string[];
+  details: string;
+}
+
+/**
+ * Runs TypeScript + Vite production build on the live server (e.g. cPanel) and
+ * triggers a zero-downtime Phusion Passenger reload via `tmp/restart.txt`.
+ * If compilation or bundling fails, automatically rolls back every provided backupId
+ * so aratraders.space never goes offline.
+ */
+export function buildAndRestartLiveServer(params?: {
+  reason?: string;
+  autoRollbackBackupIds?: string[];
+  skipRestart?: boolean;
+}): LiveBuildAndRestartResult {
+  const rolledBackIds: string[] = [];
+  if (!isWorkspaceCodeEditable()) {
+    return {
+      ok: false,
+      typeCheckOk: false,
+      buildOk: false,
+      restarted: false,
+      rolledBackIds,
+      details: 'Live build & restart unavailable: workspace is read-only or ALLOW_LIVE_SELF_EDIT=false.',
+    };
+  }
+
+  const tsRes = runQuickTypeScriptCheck();
+  if (!tsRes.ok) {
+    for (const bid of [...(params?.autoRollbackBackupIds || [])].reverse()) {
+      const rb = rollbackWorkspaceSourceFile(bid);
+      if (rb.ok) rolledBackIds.push(bid);
+    }
+    return {
+      ok: false,
+      typeCheckOk: false,
+      buildOk: false,
+      restarted: false,
+      rolledBackIds,
+      details: `Live deploy aborted because TypeScript check failed${rolledBackIds.length > 0 ? ` (AUTO-ROLLED BACK ${rolledBackIds.length} file(s))` : ''}: ${tsRes.output.slice(0, 320)}`,
+    };
+  }
+
+  let buildOk = false;
+  let buildErrMsg = '';
+  try {
+    const viteBin = path.join(WORKSPACE_ROOT, 'node_modules', '.bin', 'vite');
+    const cmd = fs.existsSync(viteBin) ? viteBin : 'npx';
+    const args = fs.existsSync(viteBin) ? ['build'] : ['vite', 'build'];
+    execFileSync(cmd, args, {
+      cwd: WORKSPACE_ROOT,
+      timeout: 90_000,
+      stdio: 'pipe',
+      encoding: 'utf8',
+    });
+    buildOk = true;
+  } catch (err: unknown) {
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    buildErrMsg = `${e.stdout || ''}\n${e.stderr || ''}\n${e.message || ''}`.trim().slice(0, 420);
+    buildOk = false;
+  }
+
+  if (!buildOk) {
+    for (const bid of [...(params?.autoRollbackBackupIds || [])].reverse()) {
+      const rb = rollbackWorkspaceSourceFile(bid);
+      if (rb.ok) rolledBackIds.push(bid);
+    }
+    return {
+      ok: false,
+      typeCheckOk: true,
+      buildOk: false,
+      restarted: false,
+      rolledBackIds,
+      details: `Live Vite build failed${rolledBackIds.length > 0 ? ` (AUTO-ROLLED BACK ${rolledBackIds.length} file(s) to keep aratraders.space online)` : ''}: ${buildErrMsg}`,
+    };
+  }
+
+  let restarted = false;
+  let restartNote = 'Skipped restart as requested.';
+  if (!params?.skipRestart) {
+    const restartRes = triggerPassengerRestart(params?.reason || 'Aratraders AI 7 autonomous live build');
+    restarted = restartRes.ok;
+    restartNote = restartRes.details;
+  }
+
+  return {
+    ok: true,
+    typeCheckOk: true,
+    buildOk: true,
+    restarted,
+    rolledBackIds,
+    details: `LIVE BUILD SUCCEEDED (tsc + vite build 0 errors). ${restartNote}`,
   };
 }
 

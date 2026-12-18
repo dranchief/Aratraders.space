@@ -158,7 +158,7 @@ function wrapFrame(title: string, subtitle: string, tabLabel: string, capturedAt
   <!-- Founder Admin Dashboard Header -->
   <rect x="24" y="56" width="912" height="66" rx="16" fill="#151024" stroke="#F59E0B" stroke-opacity="0.22"/>
   <rect x="40" y="70" width="38" height="38" rx="10" fill="url(#goldGrad)"/>
-  <text x="59" y="95" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="900" fill="#120D05">SW</text>
+  <text x="59" y="95" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="900" fill="#120D05">AR</text>
   <text x="92" y="86" font-family="ui-sans-serif, system-ui, sans-serif" font-size="17" font-weight="800" fill="#FFFFFF">${esc(title, 56)}</text>
   <text x="92" y="106" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" fill="#94A3B8">${esc(subtitle, 78)}</text>
 
@@ -170,7 +170,7 @@ function wrapFrame(title: string, subtitle: string, tabLabel: string, capturedAt
 
   <!-- Verified Footer Stamp -->
   <line x1="24" y1="606" x2="936" y2="606" stroke="#FFFFFF" stroke-opacity="0.08"/>
-  <text x="24" y="626" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#64748B">SafeWallet Institutional AI Council · 100% Real Verified Live Telemetry (Zero Demo)</text>
+  <text x="24" y="626" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#64748B">Aratraders Institutional AI Council · 100% Real Verified Live Telemetry (Zero Demo)</text>
   <text x="936" y="626" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#94A3B8">Captured: ${esc(fmtTimeUtc(capturedAt), 30)}</text>
 </svg>`;
 }
@@ -597,7 +597,7 @@ export function captureLiveCouncilScreenshot(params: {
   const now = Date.now();
   const id = `shot_${now}_${randomBytes(4).toString('hex')}`;
 
-  let title = params.customTitle?.trim() || 'SafeWallet Founder Admin Dashboard';
+  let title = params.customTitle?.trim() || 'Aratraders Founder Admin Dashboard';
   let subtitle = 'Live Server Telemetry Snapshot · aratraders.space';
   let tabLabel = 'ADMIN OVERVIEW';
   let bodySvg = '';

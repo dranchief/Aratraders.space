@@ -2808,3 +2808,33 @@ function startAutonomousQuantCoordinator(): void {
     void runAutonomousBotCycle(false);
   }, 45_000);
 }
+
+/**
+ * Invoked by `/api/cron/heartbeat` (cPanel 24/7 Cron Job) to guarantee position monitors
+ * and autonomous multi-market bot scans execute continuously on self-hosted servers.
+ */
+export async function runAhraxhyCronHeartbeatTick(): Promise<{
+  autonomousBotRunning: boolean;
+  executionMode: string;
+  liveTradingEnabled: boolean;
+  openPositionsCount: number;
+  autoScansCompleted: number;
+  lastAutoScanAt: number | null;
+  tickResult: { scannedSymbols: string[]; dispatched: number; closedByGuard: number };
+}> {
+  const cycleRes = await runAutonomousBotCycle(false);
+
+  return {
+    autonomousBotRunning: Boolean(quantState.autonomousBotRunning),
+    executionMode: quantState.executionMode,
+    liveTradingEnabled: Boolean(quantState.liveTradingEnabled),
+    openPositionsCount: quantState.positions.filter((p) => p.status === 'OPEN').length,
+    autoScansCompleted: quantState.autoScansCompleted,
+    lastAutoScanAt: quantState.lastAutoScanAt || null,
+    tickResult: {
+      scannedSymbols: cycleRes.scanned,
+      dispatched: cycleRes.dispatched,
+      closedByGuard: cycleRes.closedByGuard,
+    },
+  };
+}

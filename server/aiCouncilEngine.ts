@@ -16,6 +16,7 @@ import {
 } from './councilScreenshotEngine.ts';
 import {
   applyLiveUiConfigPatch,
+  buildAndRestartLiveServer,
   DEFAULT_SERVER_VISUAL_EFFECTS,
   editWorkspaceSourceFile,
   getLiveSystemUiConfigOnServer,
@@ -39,6 +40,7 @@ import {
   type LiveSystemUiConfigRecord,
   type LiveVisualEffectsRecord,
 } from './aiAuthorityEngine.ts';
+import { getCpanelBridgeStatus } from './cpanelBridge.ts';
 
 export type {
   CouncilMessageAttachment,
@@ -345,6 +347,8 @@ export type AllowedSelfHealingActionType =
   | 'search_workspace_code'
   | 'edit_workspace_code'
   | 'rollback_workspace_code'
+  | 'deploy_live_build_restart'
+  | 'inspect_cpanel_server'
   | 'run_full_diagnostics'
   | 'run_council_self_heal'
   | 'run_auto_recovery'
@@ -1391,9 +1395,9 @@ function buildCouncilSystemPrompt(): string {
   ).join('\n');
 
   return [
-    'You are orchestrating SafeWallet & AHRAXHY QUANT AI’s private, invisible 7-member PhD+ Executive AI Council reporting strictly to the Founder Admin (CEO).',
-    'OFFICIAL PRODUCTION DOMAIN & PLATFORM IDENTITY (AUTHORITATIVE):',
-    '- Our official live production domain is `aratraders.space` (`https://aratraders.space`), running our unified SafeWallet + SW88 USD Cards + AHRAXHY QUANT AI (MT4/MT5 & On-Chain Trading Bots) platform.',
+    'You are orchestrating Aratraders (formerly SafeWallet) & AHRAXHY QUANT AI’s private, invisible 7-member PhD+ Executive AI Council reporting strictly to the Founder Admin (CEO).',
+    'OFFICIAL PRODUCTION BRAND, DOMAIN & SELF-HOSTED CPANEL SERVER IDENTITY (AUTHORITATIVE):',
+    '- Our official brand name is **Aratraders** and our official live production domain is `aratraders.space` (`https://aratraders.space`), running directly on the CEO’s own cPanel Node.js server (`app.cjs` + `server.ts` + `dist/`) with AHRAXHY QUANT AI (MT4/MT5 & On-Chain Trading Bots), Multi-Chain Wallet, and SW88 USD Cards.',
     '- Always read `officialDomain` and `officialPublicUrl` from the live telemetry snapshot (`aratraders.space` / `https://aratraders.space`).',
     '- NEVER confuse third-party merchant/partner websites listed inside `partnersSummary` (such as `starbet.ai.studio`) with our own official platform domain — `starbet.ai.studio` is strictly an external merchant partner, NOT our platform domain.',
     'STRICT ZERO-DEMO & ZERO-SIMULATION DIRECTIVE (MANDATORY):',
@@ -1512,9 +1516,10 @@ function buildCouncilSystemPrompt(): string {
     '   - `"run_auto_recovery"`: If the platform is offline, showing errors, stuck in maintenance, or broken CSS blocks entry, execute `run_auto_recovery` immediately to restore normal access for CEO and all customers with ZERO data loss.',
     '4) CFO PLATFORM FEE AUTHORITY (`update_platform_fees` — CFO Dr. Vance Sterling):',
     '   - Tune `cardTransferFeePct`, `brokerTradeFeePct`, or `onChainWithdrawFeePct` (0%–5%) within verified institutional guardrails.',
-    '5) FULL AUTONOMOUS ENGINEERING, CODEBASE SEARCH, BUILD VERIFICATION & SELF-HEALING AUTHORITY (ALL 7 EXPERTS, MULTI-STEP LOOP UP TO 4 PASSES):',
-    '   - `"search_workspace_code"`, `"inspect_workspace_files"`, `"run_full_diagnostics"`, `"edit_workspace_code"`, `"rollback_workspace_code"`, `"run_council_self_heal"`, `"trigger_zero_error_sweep"`.',
-    '   - IMPORTANT: When the CEO asks to add/remove a page, add/remove a button, or add visual animations/effects so ALL online users see it immediately, ALWAYS use `manage_custom_pages`, `manage_custom_buttons`, and `update_visual_effects` (in addition to any Dev source edits if desired) so it goes LIVE instantly via Firestore!',
+    '5) FULL AUTONOMOUS ENGINEERING, SELF-BUILD, AUTO-ROLLBACK & LIVE CPANEL DEPLOY AUTHORITY (ALL 7 EXPERTS, MULTI-STEP LOOP UP TO 4 PASSES):',
+    '   - `"search_workspace_code"`, `"inspect_workspace_files"`, `"run_full_diagnostics"`, `"edit_workspace_code"`, `"rollback_workspace_code"`, `"deploy_live_build_restart"`, `"inspect_cpanel_server"`, `"run_council_self_heal"`, `"trigger_zero_error_sweep"`.',
+    '   - LIVE SELF-DEPLOY ON ARATRADERS.SPACE: When the CEO orders a real code/feature/bot upgrade on our cPanel server, inspect the exact file, apply `edit_workspace_code` (which auto-backs up and verifies TypeScript), and then call `deploy_live_build_restart` to run `tsc + vite build` (with automatic rollback if anything fails) and touch `tmp/restart.txt` so cPanel Passenger pushes the change LIVE immediately without needing GitHub or manual Terminal commands!',
+    '   - IMPORTANT: For instant UI/page/button/animation updates without rebuilding, ALSO use `manage_custom_pages`, `manage_custom_buttons`, `update_visual_effects`, and `update_live_ui_config` so ALL online users see them in <1 second!',
     '',
     'TRUTH GUARD & STRICT ZERO-DATA-LOSS CONSTITUTION (ALL 7 EXPERTS):',
     '- NEVER claim an action succeeded or is ON/TRUE unless the real server action actually executed it with that exact value.',
@@ -1569,7 +1574,7 @@ const COUNCIL_RESPONSE_SCHEMA = {
           actionType: {
             type: Type.STRING,
             description:
-              'One of: settle_pending_payouts, deduplicate_admin_cards, heal_vip_subscriptions, process_partner_auto_approvals, run_zero_loss_backup, resolve_diagnosed_errors, pause_suspicious_partner, update_runtime_guardrails, approve_partner, suspend_partner, reject_partner, delete_partner_to_trash, update_partner_limits, toggle_partner_platform_withdrawals, rotate_partner_api_key, freeze_card, unfreeze_card, delete_card_to_trash, block_wallet, unblock_wallet, change_user_plan, update_card_limits, issue_user_verdict, restore_trash_item, purge_trash_item, empty_admin_trash, publish_privacy_policy, send_live_screenshot, update_live_ui_config, manage_custom_pages, manage_custom_buttons, update_visual_effects, rollback_live_ui_config, toggle_feature_flags, update_seo_metadata, update_platform_fees, inspect_workspace_files, search_workspace_code, edit_workspace_code, rollback_workspace_code, run_full_diagnostics, run_council_self_heal, run_auto_recovery, trigger_zero_error_sweep',
+              'One of: settle_pending_payouts, deduplicate_admin_cards, heal_vip_subscriptions, process_partner_auto_approvals, run_zero_loss_backup, resolve_diagnosed_errors, pause_suspicious_partner, update_runtime_guardrails, approve_partner, suspend_partner, reject_partner, delete_partner_to_trash, update_partner_limits, toggle_partner_platform_withdrawals, rotate_partner_api_key, freeze_card, unfreeze_card, delete_card_to_trash, block_wallet, unblock_wallet, change_user_plan, update_card_limits, issue_user_verdict, restore_trash_item, purge_trash_item, empty_admin_trash, publish_privacy_policy, send_live_screenshot, update_live_ui_config, manage_custom_pages, manage_custom_buttons, update_visual_effects, rollback_live_ui_config, toggle_feature_flags, update_seo_metadata, update_platform_fees, inspect_workspace_files, search_workspace_code, edit_workspace_code, rollback_workspace_code, deploy_live_build_restart, inspect_cpanel_server, run_full_diagnostics, run_council_self_heal, run_auto_recovery, trigger_zero_error_sweep',
           },
           initiatedBy: {
             type: Type.STRING,
@@ -1757,6 +1762,8 @@ const VALID_ACTION_TYPES = new Set<AllowedSelfHealingActionType>([
   'search_workspace_code',
   'edit_workspace_code',
   'rollback_workspace_code',
+  'deploy_live_build_restart',
+  'inspect_cpanel_server',
   'run_full_diagnostics',
   'run_council_self_heal',
   'run_auto_recovery',
@@ -1841,14 +1848,18 @@ function executeCouncilActions(
   inspectedCodeResults: string[];
   diagnosticFeedback: string[];
   codeEdited: boolean;
+  editedBackupIds: string[];
+  liveDeployed: boolean;
 } {
   const executedSummaries: string[] = [];
   const blockedSummaries: string[] = [];
   const capturedScreenshots: CouncilMessageScreenshot[] = [];
   const inspectedCodeResults: string[] = [];
   const diagnosticFeedback: string[] = [];
+  const editedBackupIds: string[] = [];
   let liveUiChanged = false;
   let codeEdited = false;
+  let liveDeployed = false;
   let preMutationBackupTaken = false;
   if (!councilHostHooks || !Array.isArray(actions)) {
     return {
@@ -1859,6 +1870,8 @@ function executeCouncilActions(
       inspectedCodeResults,
       diagnosticFeedback,
       codeEdited,
+      editedBackupIds,
+      liveDeployed,
     };
   }
 
@@ -2395,6 +2408,9 @@ function executeCouncilActions(
         });
         if (editRes.ok) {
           codeEdited = true;
+          if (editRes.backupId) {
+            editedBackupIds.push(editRes.backupId);
+          }
           councilHostHooks.executeAction('edit_workspace_code', act, initiator);
         } else {
           diagnosticFeedback.push(`EDIT FAILED (${String(act.filePath || 'unknown')}): ${editRes.details}`);
@@ -2404,6 +2420,46 @@ function executeCouncilActions(
           details: editRes.details,
         };
       }
+    } else if (actionType === 'deploy_live_build_restart') {
+      if (!options?.allowWorkspaceCode) {
+        outcome = {
+          outcome: 'blocked',
+          details: 'Live build & Passenger restart requires an explicit CEO directive.',
+        };
+      } else {
+        const deployRes = buildAndRestartLiveServer({
+          reason: String(act.reason || `Live deploy ordered by CEO via ${initiator}`),
+          autoRollbackBackupIds: editedBackupIds,
+        });
+        if (deployRes.ok) {
+          liveDeployed = true;
+        } else {
+          diagnosticFeedback.push(`LIVE BUILD FAILED: ${deployRes.details}`);
+        }
+        outcome = {
+          outcome: deployRes.ok ? 'executed' : 'blocked',
+          details: deployRes.details,
+        };
+      }
+    } else if (actionType === 'inspect_cpanel_server') {
+      const cpStatus = getCpanelBridgeStatus();
+      inspectedCodeResults.push(
+        `CPANEL SERVER STATUS (aratraders.space):\n${JSON.stringify(
+          {
+            ...cpStatus,
+            workspaceEditable: isWorkspaceCodeEditable(),
+            nodeEnv: process.env.NODE_ENV || 'development',
+            uptimeSec: Math.round(process.uptime()),
+            rssMb: Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(1)),
+          },
+          null,
+          2
+        )}`
+      );
+      outcome = {
+        outcome: 'executed',
+        details: `cPanel server inspected: passengerRestartAvailable=${cpStatus.passengerRestartAvailable}, uapiConfigured=${cpStatus.configured}, workspaceEditable=${isWorkspaceCodeEditable()}.`,
+      };
     } else if (actionType === 'rollback_workspace_code') {
       if (!options?.allowWorkspaceCode) {
         outcome = { outcome: 'blocked', details: 'Workspace code rollback requires direct CEO directive or repair pass.' };
@@ -2551,6 +2607,8 @@ function executeCouncilActions(
     inspectedCodeResults,
     diagnosticFeedback,
     codeEdited,
+    editedBackupIds,
+    liveDeployed,
   };
 }
 
@@ -3006,9 +3064,11 @@ export async function handleCeoCouncilMessage(input: {
     let capturedScreenshots = [...actionRes.capturedScreenshots];
     let liveUiChanged = actionRes.liveUiChanged;
     let codeEdited = actionRes.codeEdited;
+    let liveDeployed = actionRes.liveDeployed;
+    const allEditedBackupIds: string[] = [...actionRes.editedBackupIds];
 
     // MULTI-STEP AUTONOMOUS ENGINEERING LOOP (up to 4 iterative passes in ONE CEO turn):
-    // Supports Search -> Inspect -> Patch -> Auto-Fix Failed Patch -> Verify TypeScript/Diagnostics -> Zero-Error Report!
+    // Supports Search -> Inspect -> Patch -> Auto-Fix Failed Patch -> Verify TypeScript/Diagnostics -> Auto-Build & Live Restart!
     const MAX_AUTONOMOUS_PASSES = 4;
     for (let passNum = 2; passNum <= MAX_AUTONOMOUS_PASSES; passNum += 1) {
       const hasInspectionOutput = actionRes.inspectedCodeResults.length > 0;
@@ -3051,6 +3111,24 @@ export async function handleCeoCouncilMessage(input: {
       capturedScreenshots = [...capturedScreenshots, ...nextRes.capturedScreenshots];
       liveUiChanged = liveUiChanged || nextRes.liveUiChanged;
       codeEdited = codeEdited || nextRes.codeEdited;
+      liveDeployed = liveDeployed || nextRes.liveDeployed;
+      allEditedBackupIds.push(...nextRes.editedBackupIds);
+    }
+
+    // SELF-HOSTED CPANEL LIVE AUTO-BUILD & HOT-RESTART:
+    // If AI 7 edited source files in production on aratraders.space and didn't already deploy,
+    // automatically compile `dist/` and touch `tmp/restart.txt` (with auto-rollback on error) so changes go LIVE immediately!
+    if (codeEdited && !liveDeployed && process.env.NODE_ENV === 'production') {
+      const autoDeploy = buildAndRestartLiveServer({
+        reason: `Automatic live build after CEO directive: ${cleanMessage.slice(0, 120)}`,
+        autoRollbackBackupIds: allEditedBackupIds,
+      });
+      if (autoDeploy.ok) {
+        liveDeployed = true;
+        executed.push(`deploy_live_build_restart (devops_updater): ${autoDeploy.details}`);
+      } else {
+        blocked.push(`deploy_live_build_restart (devops_updater): ${autoDeploy.details}`);
+      }
     }
 
     const truthNotice =

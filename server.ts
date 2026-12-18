@@ -21,7 +21,10 @@ import { resolveConfinedScreenshotPath } from './server/councilScreenshotEngine.
 import { registerAhraxhyInstitutionalSuite } from './server/ahraxhyInstitutionalSuite.ts';
 import { registerAhraxhyAlphaEngine } from './server/ahraxhyAlphaEngine.ts';
 import { registerAhraxhyInstitutionalCore } from './server/ahraxhyInstitutionalCore.ts';
-import { registerAhraxhyQuantAi } from './server/ahraxhyQuantAiEngine.ts';
+import {
+  registerAhraxhyQuantAi,
+  runAhraxhyCronHeartbeatTick,
+} from './server/ahraxhyQuantAiEngine.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import { requireAuth as requireFirebaseBearerAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
@@ -52,6 +55,7 @@ import {
 } from './server/aiCouncilEngine.ts';
 import {
   applyLiveUiConfigPatch,
+  buildAndRestartLiveServer,
   getLiveSystemUiConfigOnServer,
   getLiveUiRollbackHistory,
   getPlatformFeeOverrides,
@@ -59,6 +63,10 @@ import {
   hydrateLiveUiConfigFromCloud,
   isWorkspaceCodeEditable,
 } from './server/aiAuthorityEngine.ts';
+import {
+  fetchCpanelServerHealth,
+  getCpanelBridgeStatus,
+} from './server/cpanelBridge.ts';
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -21429,9 +21437,93 @@ app.get('/api/health', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.status(200).json({
     ok: true,
+    brand: 'Aratraders',
+    domain: 'aratraders.space',
     status: 'online',
     timestamp: Date.now(),
     uptimeSeconds: Math.round(process.uptime()),
+  });
+});
+
+// 24/7 cPanel Cron Job Keep-Alive & Autonomous Bots / AI Watchdog Heartbeat
+// Recommended cPanel Cron (every minute): curl -fsS https://aratraders.space/api/cron/heartbeat >/dev/null 2>&1
+let lastCronHeavyTickAt = 0;
+let lastCronBotsSummary: Awaited<ReturnType<typeof runAhraxhyCronHeartbeatTick>> | null = null;
+const handleCronHeartbeat = async (req: express.Request, res: express.Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const configuredCronSecret = String(process.env.CRON_SECRET || '').trim();
+  if (configuredCronSecret) {
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+    const headerSecret = String(req.headers['x-cron-secret'] || '').trim();
+    const supplied = bearer || headerSecret;
+    const expectedHash = createHash('sha256').update(configuredCronSecret).digest();
+    const suppliedHash = createHash('sha256').update(supplied || '').digest();
+    if (!supplied || !timingSafeEqual(expectedHash, suppliedHash)) {
+      res.status(401).json({ ok: false, error: 'Unauthorized cron heartbeat.' });
+      return;
+    }
+  }
+
+  const now = Date.now();
+  let ranBotTick = false;
+  if (now - lastCronHeavyTickAt >= 25_000) {
+    lastCronHeavyTickAt = now;
+    try {
+      lastCronBotsSummary = await runAhraxhyCronHeartbeatTick();
+      ranBotTick = true;
+    } catch {
+      // Non-fatal keep-alive tick
+    }
+  }
+
+  const cpStatus = getCpanelBridgeStatus();
+  res.status(200).json({
+    ok: true,
+    brand: 'Aratraders',
+    domain: 'aratraders.space',
+    status: 'alive_24_7',
+    timestamp: new Date(now).toISOString(),
+    uptimeSeconds: Math.round(process.uptime()),
+    ranBotTick,
+    bots: lastCronBotsSummary,
+    cpanel: {
+      passengerRestartAvailable: cpStatus.passengerRestartAvailable,
+      uapiConfigured: cpStatus.configured,
+    },
+  });
+};
+app.get('/api/cron/heartbeat', handleCronHeartbeat);
+app.post('/api/cron/heartbeat', handleCronHeartbeat);
+
+// Founder Admin cPanel Live Server Telemetry & On-Demand Live Build/Restart Controls
+app.get('/api/admin/cpanel/status', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const admin = await requireFounderAdmin(req, res);
+  if (!admin) return;
+  const health = await fetchCpanelServerHealth();
+  res.status(200).json({
+    ok: true,
+    brand: 'Aratraders',
+    domain: 'aratraders.space',
+    workspaceEditable: isWorkspaceCodeEditable(),
+    cpanel: health,
+  });
+});
+
+app.post('/api/admin/cpanel/build-restart', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const admin = await requireFounderAdmin(req, res);
+  if (!admin) return;
+  const reason = String((req.body as { reason?: unknown } | undefined)?.reason || 'CEO manual live build & restart')
+    .replace(/[\r\n<>]/g, ' ')
+    .trim()
+    .slice(0, 180);
+  const result = buildAndRestartLiveServer({ reason });
+  res.status(result.ok ? 200 : 500).json({
+    brand: 'Aratraders',
+    domain: 'aratraders.space',
+    ...result,
   });
 });
 

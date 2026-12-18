@@ -1271,7 +1271,7 @@ export function AdminAiCouncilPanel({
               </div>
               <div className="min-w-0">
                 <div className="text-sm font-bold leading-tight truncate flex items-center gap-1.5">
-                  <span>{isSw ? 'SafeWallet CEO & AI 7' : 'SafeWallet CEO & 7 Experts'}</span>
+                  <span>{isSw ? 'Aratraders CEO & AI 7' : 'Aratraders CEO & 7 Experts'}</span>
                   <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-white/15 text-emerald-100 shrink-0">
                     REAL ONLY
                   </span>
@@ -1933,7 +1933,7 @@ export function AdminAiCouncilPanel({
                   </span>
                 </div>
                 <h4 className="font-display text-base font-bold text-[#111B21] dark:text-[#E9EDEF] mt-0.5">
-                  {state?.legalPolicy?.title || 'SafeWallet Privacy Policy & Terms'}
+                  {state?.legalPolicy?.title || 'Aratraders Privacy Policy & Terms'}
                 </h4>
                 <div className="text-[11px] font-mono text-slate-500 mt-0.5">
                   Effective: {state?.legalPolicy?.effectiveDate || '—'} · Updated by: {state?.legalPolicy?.updatedBy || 'chief_compliance'}
@@ -1945,8 +1945,8 @@ export function AdminAiCouncilPanel({
                   setTargetRole('chief_compliance');
                   setCeoInput(
                     isSw
-                      ? 'Kagua na usasishe Privacy Policy & Terms of Service za SafeWallet ziendane na sheria za sasa na ulindaji wa fedha halisi.'
-                      : 'Review and publish an updated SafeWallet Privacy Policy & Terms of Service aligned with current compliance and real-funds governance.'
+                      ? 'Kagua na usasishe Privacy Policy & Terms of Service za Aratraders ziendane na sheria za sasa na ulindaji wa fedha halisi.'
+                      : 'Review and publish an updated Aratraders Privacy Policy & Terms of Service aligned with current compliance and real-funds governance.'
                   );
                   setSubTab('chat');
                 }}
