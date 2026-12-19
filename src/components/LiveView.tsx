@@ -1,21 +1,23 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  BadgeCheck,
   Camera,
   CameraOff,
-  Coins,
-  Crown,
-  Eye,
+  ChevronRight,
+  Flame,
   Gift,
   Mic,
   MicOff,
   Pin,
   Radio,
   Send,
+  Share2,
   ShieldAlert,
   Swords,
   UserPlus,
   Users,
   VideoOff,
+  X,
 } from 'lucide-react';
 import { api, formatCompactCount } from '../lib/api';
 import { wsClient, type WsEventPayload } from '../lib/ws';
@@ -47,16 +49,26 @@ export function LiveView({
   const [activeRoom, setActiveRoom] = useState<LiveRoomItem | null>(null);
   const [messages, setMessages] = useState<LiveMessageItem[]>([]);
   const [gifts, setGifts] = useState<GiftItem[]>([]);
-  const [giftBanner, setGiftBanner] = useState<{ icon: string; name: string; sender: string; coins: number } | null>(null);
+  const [giftBanner, setGiftBanner] = useState<{
+    icon: string;
+    name: string;
+    sender: string;
+    senderAvatar?: string | null;
+    combo: number;
+  } | null>(null);
 
   // Start Live form
+  const [goLiveOpen, setGoLiveOpen] = useState(false);
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState('General');
   const [starting, setStarting] = useState(false);
 
-  // Chat & Mod inputs
+  // Chat, Gift Sheet & Host Tools
   const [chatText, setChatText] = useState('');
   const [giftOpen, setGiftOpen] = useState(false);
+  const [giftTab, setGiftTab] = useState<'gifts' | 'exclusive'>('gifts');
+  const [selectedGiftId, setSelectedGiftId] = useState<string | null>(null);
+  const [hostToolsOpen, setHostToolsOpen] = useState(false);
   const [pinInput, setPinInput] = useState('');
   const [modTargetQuery, setModTargetQuery] = useState('');
   const [modCandidates, setModCandidates] = useState<PublicUser[]>([]);
@@ -64,6 +76,7 @@ export function LiveView({
   // Real Camera / Mic + WebRTC + Replay Recording
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -83,11 +96,18 @@ export function LiveView({
     loadRooms();
     api
       .getWalletCatalog()
-      .then((res) => setGifts(res.gifts))
+      .then((res) => {
+        const enabled = res.gifts.filter((g) => g.enabled);
+        setGifts(enabled);
+        if (enabled[0]) setSelectedGiftId(enabled[0].id);
+      })
       .catch(() => {});
   }, []);
 
-  // Cleanup camera & peers on unmount or room switch
+  useEffect(() => {
+    chatScrollRef.current?.scrollTo({ top: chatScrollRef.current.scrollHeight, behavior: 'smooth' });
+  }, [messages.length]);
+
   const stopMediaAndPeers = () => {
     for (const pc of peersRef.current.values()) {
       pc.close();
@@ -111,7 +131,6 @@ export function LiveView({
     };
   }, []);
 
-  // Attach WebSocket live events & WebRTC signaling when inside an active room
   useEffect(() => {
     if (!activeRoom) return;
     wsClient.send({ type: 'live:join', roomId: activeRoom.id });
@@ -126,7 +145,6 @@ export function LiveView({
       if (ev.type === 'live:viewers') {
         const count = Number(ev.viewerCount || 0);
         setActiveRoom((prev) => (prev ? { ...prev, viewerCount: count } : prev));
-        // If we are the host broadcasting real camera media and a new viewer joined, send WebRTC Offer
         if (activeRoom.isHost && localStreamRef.current && typeof ev.joinedSocketId === 'string') {
           const targetSocketId = ev.joinedSocketId;
           if (targetSocketId !== wsClient.getSocketId()) {
@@ -151,15 +169,21 @@ export function LiveView({
               }
             : prev
         );
-        setGiftBanner({
+        const senderName = sender?.displayName || sender?.username || 'Viewer';
+        setGiftBanner((prev) => ({
           icon: g.icon,
           name: g.name,
-          sender: sender?.username || 'viewer',
-          coins: g.totalCost,
-        });
-        window.setTimeout(() => setGiftBanner(null), 3400);
+          sender: senderName,
+          senderAvatar: sender?.avatarUrl || null,
+          combo: prev && prev.sender === senderName && prev.name === g.name ? prev.combo + 1 : 1,
+        }));
+        window.setTimeout(() => {
+          setGiftBanner((prev) => (prev && prev.sender === senderName && prev.name === g.name ? null : prev));
+        }, 4000);
       } else if (ev.type === 'live:pin') {
-        setActiveRoom((prev) => (prev ? { ...prev, pinnedMessage: String(ev.pinnedMessage || '') } : prev));
+        setActiveRoom((prev) =>
+          prev ? { ...prev, pinnedMessage: String(ev.pinnedMessage || '') } : prev
+        );
       } else if (ev.type === 'live:pk_update') {
         setActiveRoom((prev) =>
           prev
@@ -172,12 +196,12 @@ export function LiveView({
             : prev
         );
       } else if (ev.type === 'live:ended') {
-        onNotify('This live stream has ended.');
+        onNotify('This LIVE stream has ended.');
         stopMediaAndPeers();
         setActiveRoom(null);
         loadRooms();
       } else if (ev.type === 'live:blocked') {
-        onNotify('You have been removed from this live room.');
+        onNotify('You have been removed from this LIVE room.');
         stopMediaAndPeers();
         setActiveRoom(null);
       } else if (ev.type === 'webrtc:offer' && !activeRoom.isHost && typeof ev.fromSocketId === 'string') {
@@ -244,7 +268,7 @@ export function LiveView({
       return;
     }
     if (title.trim().length < 2) {
-      onNotify('Enter a title for your live broadcast.');
+      onNotify('Enter a title for your LIVE broadcast.');
       return;
     }
     setStarting(true);
@@ -257,37 +281,35 @@ export function LiveView({
       setCamEnabled(true);
       setMicEnabled(true);
 
-      // Optional live replay recorder
       recordedChunksRef.current = [];
-      if (typeof MediaRecorder !== 'undefined') {
-        try {
-          const rec = new MediaRecorder(stream, { mimeType: 'video/webm' });
-          rec.ondataavailable = (ev) => {
-            if (ev.data.size > 0) recordedChunksRef.current.push(ev.data);
-          };
-          rec.start(1000);
-          recorderRef.current = rec;
-        } catch {
-          // Browser may not support webm MediaRecorder
-        }
+      try {
+        const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
+          ? 'video/webm;codecs=vp8,opus'
+          : 'video/webm';
+        const recorder = new MediaRecorder(stream, { mimeType: mime });
+        recorder.ondataavailable = (ev) => {
+          if (ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+        };
+        recorder.start(1000);
+        recorderRef.current = recorder;
+      } catch {
+        // Replay optional
       }
 
       const res = await api.startLiveRoom({ title: title.trim(), category });
       setActiveRoom(res.room);
-      setRooms((prev) => [res.room, ...prev.filter((r) => r.id !== res.room.id)]);
+      setGoLiveOpen(false);
       setTitle('');
       window.setTimeout(() => {
         if (localVideoRef.current && localStreamRef.current) {
           localVideoRef.current.srcObject = localStreamRef.current;
         }
-      }, 60);
-      onNotify('You are now LIVE on ARATRADERS.');
+      }, 100);
+      onNotify('You are now LIVE!');
     } catch (err) {
       stopMediaAndPeers();
       onNotify(
-        err instanceof Error
-          ? err.message
-          : 'Camera & microphone permission is required to start a real live stream.'
+        err instanceof Error ? err.message : 'Camera and microphone access is required to go LIVE.'
       );
     } finally {
       setStarting(false);
@@ -297,58 +319,64 @@ export function LiveView({
   const handleEndLive = async (saveReplay: boolean) => {
     if (!activeRoom) return;
     let replayVideoId: string | undefined;
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      await new Promise<void>((resolve) => {
+        recorderRef.current!.onstop = () => resolve();
+        recorderRef.current!.stop();
+      });
+    }
     if (saveReplay && recordedChunksRef.current.length > 0) {
       try {
         const blob = new Blob(recordedChunksRef.current, { type: 'video/webm' });
         const fd = new FormData();
-        fd.append('video', blob, `live_replay_${Date.now()}.webm`);
-        fd.append('caption', `LIVE Replay: ${activeRoom.title} #live #aratraders`);
+        fd.append('video', new File([blob], `live-replay-${activeRoom.id}.webm`, { type: 'video/webm' }));
+        fd.append('caption', `LIVE Replay: ${activeRoom.title} #live #replay`);
         fd.append('category', activeRoom.category);
         fd.append('visibility', 'public');
-        const uploaded = await api.uploadVideoWithProgress(fd, () => {});
-        replayVideoId = uploaded.video.id;
-        onNotify('Live replay saved to your profile videos.');
+        const up = await api.uploadVideoWithProgress(fd, () => {});
+        replayVideoId = up.video.id;
       } catch {
-        onNotify('Stream ended, but replay upload failed.');
+        // Proceed ending room even if replay upload skipped
       }
     }
     await api.endLiveRoom(activeRoom.id, replayVideoId).catch(() => {});
     stopMediaAndPeers();
     setActiveRoom(null);
+    setHostToolsOpen(false);
     loadRooms();
+    onNotify(replayVideoId ? 'LIVE ended and replay saved.' : 'LIVE stream ended.');
   };
 
-  const toggleCam = () => {
-    if (!localStreamRef.current) return;
-    const next = !camEnabled;
-    localStreamRef.current.getVideoTracks().forEach((t) => {
-      t.enabled = next;
-    });
-    setCamEnabled(next);
+  const handleToggleCam = () => {
+    const track = localStreamRef.current?.getVideoTracks()[0];
+    if (track) {
+      track.enabled = !track.enabled;
+      setCamEnabled(track.enabled);
+    }
   };
 
-  const toggleMic = () => {
-    if (!localStreamRef.current) return;
-    const next = !micEnabled;
-    localStreamRef.current.getAudioTracks().forEach((t) => {
-      t.enabled = next;
-    });
-    setMicEnabled(next);
+  const handleToggleMic = () => {
+    const track = localStreamRef.current?.getAudioTracks()[0];
+    if (track) {
+      track.enabled = !track.enabled;
+      setMicEnabled(track.enabled);
+    }
   };
 
   const handleSendChat = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeRoom || !chatText.trim()) return;
+    if (!activeRoom) return;
     if (!currentUser) {
       onRequireAuth();
       return;
     }
+    const clean = chatText.trim();
+    if (!clean) return;
+    setChatText('');
     try {
-      const res = await api.sendLiveMessage(activeRoom.id, chatText.trim());
-      setMessages((prev) => (prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]));
-      setChatText('');
+      await api.sendLiveMessage(activeRoom.id, clean);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Message failed.');
+      onNotify(err instanceof Error ? err.message : 'Could not send message.');
     }
   };
 
@@ -363,498 +391,724 @@ export function LiveView({
         giftId: gift.id,
         recipientId: activeRoom.hostId,
         roomId: activeRoom.id,
-        quantity: 1,
       });
       onUserUpdated({ coinBalance: res.coinBalance });
-      setGiftOpen(false);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Unable to send gift.');
+      onNotify(err instanceof Error ? err.message : 'Insufficient coins.');
     }
   };
 
-  const handlePin = async () => {
-    if (!activeRoom || !pinInput.trim()) return;
+  const handleFollowHost = async () => {
+    if (!activeRoom) return;
+    if (!currentUser) {
+      onRequireAuth();
+      return;
+    }
     try {
-      await api.moderateLiveRoom(activeRoom.id, { action: 'pin', text: pinInput.trim() });
-      setPinInput('');
+      const res = await api.toggleFollow(activeRoom.hostId);
+      setActiveRoom((prev) =>
+        prev
+          ? {
+              ...prev,
+              host: { ...prev.host, isFollowing: res.following, followersCount: res.followersCount },
+            }
+          : prev
+      );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not pin message.');
+      onNotify(err instanceof Error ? err.message : 'Could not update follow.');
     }
   };
 
-  const searchModUsers = async (q: string) => {
+  const handleShareLive = async () => {
+    if (!activeRoom) return;
+    const url = `${window.location.origin}/?live=${encodeURIComponent(activeRoom.id)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      onNotify('LIVE stream link copied.');
+    } catch {
+      onNotify(url);
+    }
+  };
+
+  const handleSearchModUser = async (q: string) => {
     setModTargetQuery(q);
-    if (q.trim().length < 2) {
+    if (!q.trim()) {
       setModCandidates([]);
       return;
     }
     try {
       const res = await api.search(q.trim());
-      setModCandidates(res.users.filter((u) => u.id !== currentUser?.id).slice(0, 5));
+      setModCandidates(res.users.filter((u) => u.id !== currentUser?.id));
     } catch {
       setModCandidates([]);
     }
   };
 
-  // ── Inside an Active Live Room ────────────────────────────────────────────
+  const handleModerate = async (action: string, targetUserId?: string, text?: string) => {
+    if (!activeRoom) return;
+    try {
+      const res = await api.moderateLiveRoom(activeRoom.id, { action, targetUserId, text });
+      setActiveRoom(res.room);
+      if (action === 'pin') setPinInput('');
+      onNotify('LIVE room updated.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Moderation failed.');
+    }
+  };
+
+  // ── ACTIVE FULL-SCREEN TIKTOK LIVE VIEW (Matching Screenshots 155941, 160022, 160420, 160423) ──
   if (activeRoom) {
-    const pkTotal = activeRoom.pkHostScore + activeRoom.pkOpponentScore;
-    const pkHostPct = pkTotal > 0 ? Math.round((activeRoom.pkHostScore / pkTotal) * 100) : 50;
+    const pkTotal = Math.max(1, activeRoom.pkHostScore + activeRoom.pkOpponentScore);
+    const hostPct = Math.round((activeRoom.pkHostScore / pkTotal) * 100);
+    const giftGoalTarget = 30;
+    const visibleGifts =
+      giftTab === 'exclusive' ? gifts.filter((g) => g.coinCost >= 100) : gifts;
+    const roseGift = gifts.find((g) => g.name.toLowerCase().includes('rose')) || gifts[0];
 
     return (
-      <div className="max-w-6xl mx-auto px-4 py-4 pb-24 lg:pb-8 grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Video Broadcast Stage */}
-        <div className="lg:col-span-7 relative rounded-2xl overflow-hidden bg-black border border-[var(--border-subtle)] aspect-[9/16] max-h-[82dvh] w-full mx-auto">
+      <div className="fixed inset-0 lg:left-[244px] z-40 bg-black text-white flex items-center justify-center">
+        <div className="relative w-full h-full lg:max-w-[460px] lg:h-[95dvh] lg:rounded-3xl overflow-hidden bg-zinc-950">
+          {/* Live Video Surface */}
           {activeRoom.isHost ? (
             <video
               ref={localVideoRef}
               autoPlay
               muted
               playsInline
-              className="w-full h-full object-cover"
+              className="w-full h-full object-cover scale-x-[-1]"
             />
           ) : (
-            <>
+            <div className="relative w-full h-full">
               <video
                 ref={remoteVideoRef}
                 autoPlay
                 playsInline
-                controls={remoteConnected}
                 className="w-full h-full object-cover"
               />
               {!remoteConnected && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-zinc-950/90">
-                  <Radio className="w-10 h-10 text-[#fe2c55] animate-pulse mb-3" />
-                  <p className="text-sm font-semibold text-white">
-                    Connected to @{activeRoom.host.username}&apos;s live room
-                  </p>
-                  <p className="text-xs text-zinc-400 mt-1 max-w-xs">
-                    Waiting for host WebRTC media stream handshake. Real-time chat and gifting are live.
+                <div className="absolute inset-0 flex flex-col items-center justify-center bg-zinc-950/85 text-center p-6 gap-2">
+                  <Radio className="w-10 h-10 text-[#fe2c55] animate-pulse" />
+                  <p className="text-sm font-bold">Connecting to @{activeRoom.host.username}&apos;s LIVE...</p>
+                  <p className="text-xs text-white/60 max-w-xs">
+                    Live video connects automatically via WebRTC when the host camera is active.
                   </p>
                 </div>
               )}
-            </>
+            </div>
           )}
 
-          {/* Top Bar */}
-          <div className="absolute top-3 inset-x-3 flex items-center justify-between gap-2 z-20">
-            <button
-              type="button"
-              onClick={() => onOpenProfile(activeRoom.host.username)}
-              className="flex items-center gap-2 bg-black/65 backdrop-blur-md rounded-full pl-1.5 pr-3 py-1 text-white"
-            >
-              <Avatar src={activeRoom.host.avatarUrl} name={activeRoom.host.displayName} size="sm" />
-              <div className="text-left">
-                <p className="text-xs font-bold leading-tight">@{activeRoom.host.username}</p>
-                <p className="text-[10px] text-zinc-300 flex items-center gap-1">
-                  <Coins className="w-3 h-3 text-amber-400" /> {formatCompactCount(activeRoom.totalGiftsCoins)} coins
-                </p>
-              </div>
-            </button>
+          {/* Top & Bottom Scrims */}
+          <div className="pointer-events-none absolute inset-x-0 top-0 h-32 bg-gradient-to-b from-black/65 via-black/25 to-transparent" />
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-80 bg-gradient-to-t from-black/90 via-black/45 to-transparent" />
 
-            <div className="flex items-center gap-2">
-              <span className="px-2.5 py-1 rounded-full bg-[#fe2c55] text-white text-xs font-bold flex items-center gap-1">
-                LIVE
-              </span>
-              <span className="px-2.5 py-1 rounded-full bg-black/65 text-white text-xs font-semibold flex items-center gap-1 tabular-nums">
-                <Eye className="w-3.5 h-3.5" /> {activeRoom.viewerCount}
-              </span>
-              {!activeRoom.isHost && (
+          {/* TOP OVERLAY BAR */}
+          <div className="absolute top-0 inset-x-0 z-20 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              {/* Top-left Host Pill */}
+              <div className="flex items-center gap-2 bg-black/40 backdrop-blur-md rounded-full pl-1 pr-1.5 py-1 min-w-0 max-w-[66%]">
+                <button
+                  type="button"
+                  onClick={() => onOpenProfile(activeRoom.host.username)}
+                  className="shrink-0"
+                >
+                  <Avatar
+                    src={activeRoom.host.avatarUrl}
+                    name={activeRoom.host.displayName}
+                    size="sm"
+                  />
+                </button>
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-white truncate inline-flex items-center gap-1">
+                    {activeRoom.host.displayName}
+                    {activeRoom.host.verified && (
+                      <BadgeCheck className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    )}
+                  </p>
+                  <p className="text-[10px] text-white/75 tabular-nums">
+                    {formatCompactCount(activeRoom.totalGiftsCoins)} coins
+                  </p>
+                </div>
+                {!activeRoom.isHost && !activeRoom.host.isFollowing && (
+                  <button
+                    type="button"
+                    onClick={() => void handleFollowHost()}
+                    className="h-7 px-3 rounded-full bg-[#fe2c55] text-white text-[11px] font-bold whitespace-nowrap shrink-0"
+                  >
+                    + Follow
+                  </button>
+                )}
+              </div>
+
+              {/* Top-right Viewers Pill + Close */}
+              <div className="flex items-center gap-1.5 shrink-0">
+                <div className="h-8 px-2.5 rounded-full bg-black/45 backdrop-blur-md inline-flex items-center gap-1 text-xs font-bold tabular-nums">
+                  <Users className="w-3.5 h-3.5 text-white/80" />
+                  {formatCompactCount(activeRoom.viewerCount)}
+                </div>
                 <button
                   type="button"
                   onClick={() => {
-                    stopMediaAndPeers();
-                    setActiveRoom(null);
+                    if (activeRoom.isHost) {
+                      setHostToolsOpen(true);
+                    } else {
+                      stopMediaAndPeers();
+                      setActiveRoom(null);
+                      loadRooms();
+                    }
                   }}
-                  className="px-3 py-1 rounded-full bg-black/70 text-white text-xs font-semibold"
+                  aria-label="Close LIVE"
+                  className="w-8 h-8 rounded-full bg-black/45 backdrop-blur-md flex items-center justify-center text-white"
                 >
-                  Leave
+                  <X className="w-4 h-4" />
                 </button>
-              )}
+              </div>
             </div>
+
+            {/* Second Row: Daily Ranking (left) & Gift Goal (right) */}
+            <div className="flex items-center justify-between text-[11px]">
+              <button
+                type="button"
+                onClick={onOpenWallet}
+                className="px-2.5 py-1 rounded-full bg-black/40 backdrop-blur-md inline-flex items-center gap-1 font-semibold"
+              >
+                <Flame className="w-3.5 h-3.5 text-amber-400" />
+                Daily Ranking
+              </button>
+              <div className="px-2.5 py-1 rounded-xl bg-black/40 backdrop-blur-md font-semibold tabular-nums">
+                {Math.min(giftGoalTarget, activeRoom.totalGiftsCoins)}/{giftGoalTarget} 🎁
+              </div>
+            </div>
+
+            {/* PK Battle Score Bar when active */}
+            {activeRoom.pkOpponentId && (
+              <div className="rounded-xl bg-black/55 backdrop-blur-md p-2 space-y-1">
+                <div className="flex justify-between text-[11px] font-bold tabular-nums">
+                  <span className="text-[#fe2c55]">Host: {activeRoom.pkHostScore}</span>
+                  <span className="inline-flex items-center gap-1">
+                    <Swords className="w-3.5 h-3.5 text-amber-400" /> PK BATTLE
+                  </span>
+                  <span className="text-sky-400">Challenger: {activeRoom.pkOpponentScore}</span>
+                </div>
+                <div className="h-2 rounded-full overflow-hidden flex bg-white/15">
+                  <div style={{ width: `${hostPct}%` }} className="bg-[#fe2c55] transition-all" />
+                  <div style={{ width: `${100 - hostPct}%` }} className="bg-sky-500 transition-all" />
+                </div>
+              </div>
+            )}
           </div>
 
-          {/* PK Battle Score Bar */}
-          {activeRoom.pkOpponentId && (
-            <div className="absolute top-16 inset-x-3 z-20 bg-black/70 backdrop-blur-md rounded-xl p-2.5 text-white">
-              <div className="flex items-center justify-between text-[11px] font-bold mb-1">
-                <span className="text-[#fe2c55]">Host PK: {activeRoom.pkHostScore}</span>
-                <span className="flex items-center gap-1 text-amber-400">
-                  <Swords className="w-3.5 h-3.5" /> PK BATTLE
-                </span>
-                <span className="text-sky-400">Challenger: {activeRoom.pkOpponentScore}</span>
-              </div>
-              <div className="w-full h-2 rounded-full bg-sky-500 overflow-hidden">
-                <div style={{ width: `${pkHostPct}%` }} className="h-full bg-[#fe2c55] transition-all" />
-              </div>
-            </div>
-          )}
-
-          {/* Pinned Comment */}
-          {activeRoom.pinnedMessage && (
-            <div className="absolute bottom-20 inset-x-3 z-20 bg-black/70 backdrop-blur-md border border-amber-400/40 rounded-xl px-3 py-2 text-xs text-white flex items-center gap-2">
-              <Pin className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span className="truncate">{activeRoom.pinnedMessage}</span>
-            </div>
-          )}
-
-          {/* Animated Gift Toast Overlay */}
-          {giftBanner && (
-            <div className="absolute inset-x-6 top-1/3 z-30 bg-gradient-to-r from-[#fe2c55] to-amber-500 text-white rounded-2xl p-4 shadow-2xl text-center animate-bounce">
-              <p className="text-3xl">{giftBanner.icon}</p>
-              <p className="text-sm font-extrabold mt-1">
-                @{giftBanner.sender} sent {giftBanner.name}!
-              </p>
-              <p className="text-xs text-white/90">+{giftBanner.coins} ARATRADERS Coins</p>
-            </div>
-          )}
-
-          {/* Host Live Controls */}
+          {/* Host Floating Camera/Mic Controls */}
           {activeRoom.isHost && (
-            <div className="absolute bottom-4 inset-x-3 z-20 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={toggleCam}
-                  className="p-2.5 rounded-full bg-black/70 text-white"
-                  aria-label="Toggle camera"
-                >
-                  {camEnabled ? <Camera className="w-4 h-4" /> : <CameraOff className="w-4 h-4 text-rose-400" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={toggleMic}
-                  className="p-2.5 rounded-full bg-black/70 text-white"
-                  aria-label="Toggle microphone"
-                >
-                  {micEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4 text-rose-400" />}
-                </button>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleEndLive(true)}
-                  className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
-                >
-                  End & Save Replay
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleEndLive(false)}
-                  className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
-                >
-                  End Live
-                </button>
-              </div>
+            <div className="absolute right-3 top-28 z-20 flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={handleToggleCam}
+                aria-label="Toggle camera"
+                className="w-10 h-10 rounded-full bg-black/50 backdrop-blur-md flex items-center justify-center"
+              >
+                {camEnabled ? <Camera className="w-4 h-4" /> : <CameraOff className="w-4 h-4 text-[#fe2c55]" />}
+              </button>
+              <button
+                type="button"
+                onClick={handleToggleMic}
+                aria-label="Toggle mic"
+                className="w-10 h-10 rounded-full bg-black/50 backdrop-blur-md flex items-center justify-center"
+              >
+                {micEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4 text-[#fe2c55]" />}
+              </button>
             </div>
           )}
-        </div>
 
-        {/* Right Column: Live Chat, Gifts & Host Moderation */}
-        <div className="lg:col-span-5 flex flex-col rounded-2xl bg-[var(--surface-1)] border border-[var(--border-subtle)] h-[72dvh] lg:h-[82dvh] overflow-hidden">
-          <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between">
-            <div>
-              <h2 className="text-sm font-bold truncate">{activeRoom.title}</h2>
-              <p className="text-xs text-[var(--text-muted)]">{activeRoom.category} · Real-time WebSocket Chat</p>
+          {/* MIDDLE-LEFT FLOATING GIFT COMBO BANNER (Matching Screenshots 160420 & 160423) */}
+          {giftBanner && (
+            <div className="absolute left-3 bottom-60 z-30 animate-gift-pop flex items-center gap-2">
+              <div className="flex items-center gap-2 bg-black/55 backdrop-blur-md border border-white/15 rounded-full pl-1.5 pr-3 py-1">
+                <Avatar src={giftBanner.senderAvatar || null} name={giftBanner.sender} size="xs" />
+                <div className="leading-tight">
+                  <p className="text-xs font-bold text-white max-w-[110px] truncate">
+                    {giftBanner.sender}
+                  </p>
+                  <p className="text-[10px] text-white/80">Sent {giftBanner.name}</p>
+                </div>
+                <span className="text-2xl ml-1">{giftBanner.icon}</span>
+              </div>
+              <span className="text-3xl font-black italic text-white drop-shadow-[0_2px_8px_rgba(254,44,85,0.85)] tabular-nums">
+                x{giftBanner.combo}
+              </span>
             </div>
-            <button
-              type="button"
-              onClick={onOpenWallet}
-              className="px-2.5 py-1.5 rounded-lg bg-[var(--surface-2)] text-xs font-semibold flex items-center gap-1.5"
-            >
-              <Coins className="w-3.5 h-3.5 text-amber-400" />
-              {currentUser?.coinBalance ?? 0}
-            </button>
-          </div>
+          )}
 
-          {/* Host Moderation Controls */}
-          {activeRoom.isModerator && (
-            <div className="px-4 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--surface-2)]/60 space-y-2">
-              <div className="flex items-center gap-2">
+          {/* BOTTOM FLOATING TRANSPARENT LIVE CHAT + ACTION BAR */}
+          <div className="absolute inset-x-0 bottom-0 z-20 p-3 pb-safe space-y-2.5">
+            {activeRoom.pinnedMessage && (
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-amber-500/25 backdrop-blur-md text-xs text-amber-100 max-w-full">
+                <Pin className="w-3.5 h-3.5 shrink-0 text-amber-300" />
+                <span className="truncate">{activeRoom.pinnedMessage}</span>
+              </div>
+            )}
+
+            {/* Floating Chat Messages */}
+            <div
+              ref={chatScrollRef}
+              className="max-h-44 overflow-y-auto no-scrollbar space-y-1.5 pr-8 text-[13px] leading-snug"
+            >
+              <p className="text-xs text-white/80 bg-black/30 rounded-xl px-2.5 py-1.5 inline-block">
+                Welcome to ARATRADERS LIVE! Be respectful and follow Community Guidelines.
+              </p>
+              {messages.map((m) => (
+                <div key={m.id} className="flex items-start gap-1.5">
+                  <span className="bg-black/30 rounded-xl px-2.5 py-1 inline-block max-w-full break-words">
+                    {m.sender && (
+                      <span className="font-bold text-white/80 mr-1.5">
+                        {m.sender.username}
+                        {m.senderId === activeRoom.hostId && (
+                          <span className="ml-1 px-1.5 py-0.5 rounded bg-white/20 text-[10px] font-bold">
+                            Host
+                          </span>
+                        )}
+                      </span>
+                    )}
+                    <span className={m.type === 'gift' ? 'text-amber-300 font-semibold' : 'text-white'}>
+                      {m.text}
+                    </span>
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {/* Bottom Comment Input + TikTok Quick Action Icons */}
+            <div className="flex items-center gap-2">
+              <form onSubmit={handleSendChat} className="flex-1 flex items-center gap-1.5">
                 <input
                   type="text"
-                  value={pinInput}
-                  onChange={(e) => setPinInput(e.target.value)}
-                  placeholder="Pin announcement to live room..."
-                  className="flex-1 h-8 rounded-lg bg-[var(--surface-1)] border border-[var(--border-subtle)] px-2.5 text-xs focus:outline-none"
+                  value={chatText}
+                  onChange={(e) => setChatText(e.target.value)}
+                  placeholder="Add comment"
+                  maxLength={200}
+                  className="w-full h-10 rounded-full bg-black/45 backdrop-blur-md border border-white/15 px-4 text-sm text-white placeholder:text-white/65 focus:outline-none focus:border-white/40"
                 />
+                {chatText.trim() && (
+                  <button
+                    type="submit"
+                    aria-label="Send chat"
+                    className="w-10 h-10 rounded-full bg-[#fe2c55] text-white flex items-center justify-center shrink-0"
+                  >
+                    <Send className="w-4 h-4" />
+                  </button>
+                )}
+              </form>
+
+              {(activeRoom.isHost || activeRoom.isModerator) && (
                 <button
                   type="button"
-                  onClick={() => void handlePin()}
-                  className="h-8 px-3 rounded-lg bg-[#fe2c55] text-white text-xs font-semibold"
+                  onClick={() => setHostToolsOpen(true)}
+                  className="flex flex-col items-center gap-0.5 text-[10px] text-white/90 min-w-[42px]"
                 >
-                  Pin
+                  <ShieldAlert className="w-5 h-5" />
+                  <span>Host</span>
                 </button>
+              )}
+
+              {!activeRoom.isHost && roseGift && (
+                <button
+                  type="button"
+                  onClick={() => void handleSendGift(roseGift)}
+                  className="flex flex-col items-center gap-0.5 text-[10px] text-white/90 min-w-[42px] active:scale-90 transition-transform"
+                >
+                  <span className="text-xl leading-none">{roseGift.icon}</span>
+                  <span>{roseGift.name}</span>
+                </button>
+              )}
+
+              {!activeRoom.isHost && (
+                <button
+                  type="button"
+                  onClick={() => setGiftOpen(true)}
+                  className="flex flex-col items-center gap-0.5 text-[10px] text-white/90 min-w-[42px] active:scale-90 transition-transform"
+                >
+                  <Gift className="w-5 h-5 text-[#fe2c55]" />
+                  <span>Gift</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleShareLive()}
+                className="flex flex-col items-center gap-0.5 text-[10px] text-white/90 min-w-[42px]"
+              >
+                <Share2 className="w-5 h-5" />
+                <span>Share</span>
+              </button>
+            </div>
+          </div>
+
+          {/* HALF-SCREEN TIKTOK GIFT BOTTOM SHEET (Matching Screenshot 160022) */}
+          {giftOpen && (
+            <div
+              className="absolute inset-0 z-30 flex items-end bg-black/30"
+              onClick={() => setGiftOpen(false)}
+            >
+              <div
+                className="w-full rounded-t-3xl bg-[#16171b] text-white border-t border-white/10 overflow-hidden"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {/* Level / XP Progress Strip */}
+                <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 flex-1 min-w-0">
+                    {currentUser && (
+                      <Avatar
+                        src={currentUser.avatarUrl}
+                        name={currentUser.displayName}
+                        size="xs"
+                      />
+                    )}
+                    <div className="flex-1 min-w-0 space-y-1">
+                      <p className="text-xs font-medium text-white/90 truncate">
+                        Send gifts to support @{activeRoom.host.username}
+                      </p>
+                      <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                        <div
+                          style={{
+                            width: `${Math.min(100, ((activeRoom.totalGiftsCoins % 500) / 500) * 100)}%`,
+                          }}
+                          className="h-full bg-gradient-to-r from-indigo-400 to-[#fe2c55]"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                  <button type="button" onClick={() => setGiftOpen(false)}>
+                    <X className="w-4 h-4 text-white/60" />
+                  </button>
+                </div>
+
+                {/* 4-Column Gift Grid with Inline Pink Send Button */}
+                <div className="grid grid-cols-4 gap-2 p-3 max-h-64 overflow-y-auto">
+                  {visibleGifts.map((g) => {
+                    const selected = selectedGiftId === g.id;
+                    return (
+                      <div
+                        key={g.id}
+                        onClick={() => setSelectedGiftId(g.id)}
+                        className={`rounded-xl p-2 flex flex-col items-center justify-between gap-1 cursor-pointer transition-colors ${
+                          selected
+                            ? 'bg-white/10 ring-1 ring-white/25'
+                            : 'hover:bg-white/5'
+                        }`}
+                      >
+                        <span className="text-3xl leading-none py-1">{g.icon}</span>
+                        {!selected && (
+                          <span className="text-[11px] font-medium text-white/90 truncate w-full text-center">
+                            {g.name}
+                          </span>
+                        )}
+                        <span className="text-[11px] text-amber-400 font-bold tabular-nums">
+                          🪙 {g.coinCost}
+                        </span>
+                        {selected && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleSendGift(g);
+                            }}
+                            className="w-full h-7 rounded-lg bg-[#fe2c55] hover:bg-[#e8264d] text-white text-xs font-bold mt-0.5"
+                          >
+                            Send
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Bottom Sheet Footer: Gifts | Exclusive & Coin Balance */}
+                <div className="px-4 py-3 border-t border-white/10 flex items-center justify-between pb-safe">
+                  <div className="flex items-center gap-5 text-sm font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setGiftTab('gifts')}
+                      className={giftTab === 'gifts' ? 'text-white' : 'text-white/50'}
+                    >
+                      Gifts
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGiftTab('exclusive')}
+                      className={giftTab === 'exclusive' ? 'text-white' : 'text-white/50'}
+                    >
+                      Exclusive
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGiftOpen(false);
+                      onOpenWallet();
+                    }}
+                    className="h-8 px-3 rounded-full bg-white/10 hover:bg-white/15 text-xs font-bold text-white inline-flex items-center gap-1 tabular-nums"
+                  >
+                    🪙 {currentUser?.coinBalance ?? 0}
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
-              {activeRoom.isHost && (
-                <div className="space-y-1.5">
+            </div>
+          )}
+
+          {/* HOST MODERATION & END LIVE SHEET */}
+          {hostToolsOpen && (activeRoom.isHost || activeRoom.isModerator) && (
+            <div
+              className="absolute inset-0 z-30 bg-black/70 flex items-end"
+              onClick={() => setHostToolsOpen(false)}
+            >
+              <div
+                className="w-full rounded-t-3xl bg-[#16171b] text-white p-5 space-y-4 border-t border-white/10 max-h-[80dvh] overflow-y-auto"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between">
+                  <h4 className="text-sm font-bold">Host & Moderation Controls</h4>
+                  <button type="button" onClick={() => setHostToolsOpen(false)}>
+                    <X className="w-5 h-5 text-white/60" />
+                  </button>
+                </div>
+
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={pinInput}
+                    onChange={(e) => setPinInput(e.target.value)}
+                    placeholder="Pin a message to chat..."
+                    className="flex-1 h-10 rounded-xl bg-white/10 px-3 text-xs text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleModerate('pin', undefined, pinInput)}
+                    className="px-4 h-10 rounded-xl bg-white/15 text-xs font-semibold"
+                  >
+                    Pin
+                  </button>
+                </div>
+
+                <div className="space-y-2">
                   <input
                     type="text"
                     value={modTargetQuery}
-                    onChange={(e) => void searchModUsers(e.target.value)}
-                    placeholder="Find user to invite as Guest, PK Battle, or Moderator..."
-                    className="w-full h-8 rounded-lg bg-[var(--surface-1)] border border-[var(--border-subtle)] px-2.5 text-xs focus:outline-none"
+                    onChange={(e) => void handleSearchModUser(e.target.value)}
+                    placeholder="Search user for PK Battle, Guest, Mod, Mute, or Block..."
+                    className="w-full h-10 rounded-xl bg-white/10 px-3 text-xs text-white"
                   />
-                  {modCandidates.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {modCandidates.map((u) => (
-                        <div
-                          key={u.id}
-                          className="flex items-center gap-1 rounded-lg bg-[var(--surface-1)] border border-[var(--border-subtle)] px-2 py-1 text-[11px]"
+                  {modCandidates.slice(0, 4).map((u) => (
+                    <div
+                      key={u.id}
+                      className="flex items-center justify-between gap-2 p-2 rounded-xl bg-white/5 text-xs"
+                    >
+                      <span className="font-semibold truncate">@{u.username}</span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {activeRoom.isHost && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleModerate('start_pk', u.id)}
+                              className="px-2 py-1 rounded bg-amber-500/20 text-amber-300"
+                            >
+                              PK
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleModerate('invite_guest', u.id)}
+                              className="px-2 py-1 rounded bg-sky-500/20 text-sky-300"
+                            >
+                              Guest
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleModerate('add_mod', u.id)}
+                              className="px-2 py-1 rounded bg-white/15"
+                            >
+                              Mod
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleModerate('mute', u.id)}
+                          className="px-2 py-1 rounded bg-white/10"
                         >
-                          <span className="font-semibold">@{u.username}</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void api.moderateLiveRoom(activeRoom.id, { action: 'invite_guest', targetUserId: u.id }).then(() => {
-                                onNotify(`Invited @${u.username} as guest`);
-                                setModCandidates([]);
-                              })
-                            }
-                            className="text-sky-400 hover:underline inline-flex items-center gap-0.5"
-                          >
-                            <UserPlus className="w-3 h-3" /> Guest
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void api.moderateLiveRoom(activeRoom.id, { action: 'start_pk', targetUserId: u.id }).then(() => {
-                                onNotify(`PK Battle started with @${u.username}`);
-                                setModCandidates([]);
-                              })
-                            }
-                            className="text-amber-400 hover:underline inline-flex items-center gap-0.5"
-                          >
-                            <Swords className="w-3 h-3" /> PK
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void api.moderateLiveRoom(activeRoom.id, { action: 'add_mod', targetUserId: u.id }).then(() => {
-                                onNotify(`Added @${u.username} as moderator`);
-                                setModCandidates([]);
-                              })
-                            }
-                            className="text-emerald-400 hover:underline inline-flex items-center gap-0.5"
-                          >
-                            <Crown className="w-3 h-3" /> Mod
-                          </button>
-                        </div>
-                      ))}
+                          Mute
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleModerate('block', u.id)}
+                          className="px-2 py-1 rounded bg-[#fe2c55]/25 text-[#fe2c55]"
+                        >
+                          Block
+                        </button>
+                      </div>
                     </div>
-                  )}
+                  ))}
                 </div>
-              )}
-            </div>
-          )}
 
-          {/* Chat Feed */}
-          <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
-            {messages.length === 0 ? (
-              <p className="text-xs text-[var(--text-muted)] text-center py-10">
-                Live chat is open. Say hello to @{activeRoom.host.username}!
-              </p>
-            ) : (
-              messages.map((m) => (
-                <div
-                  key={m.id}
-                  className={`text-xs rounded-xl px-3 py-2 flex items-start justify-between gap-2 ${
-                    m.type === 'gift'
-                      ? 'bg-[#fe2c55]/15 border border-[#fe2c55]/30'
-                      : 'bg-[var(--surface-2)]/70'
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <span className="font-bold text-[#fe2c55] mr-1.5">
-                      @{m.sender?.username || 'viewer'}
-                    </span>
-                    <span className="break-words">{m.text}</span>
-                  </div>
-                  {activeRoom.isModerator && m.senderId !== activeRoom.hostId && m.senderId !== currentUser?.id && (
+                {activeRoom.isHost && (
+                  <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-white/10">
                     <button
                       type="button"
-                      onClick={() =>
-                        void api.moderateLiveRoom(activeRoom.id, { action: 'mute', targetUserId: m.senderId }).then(() =>
-                          onNotify(`Muted @${m.sender?.username || 'user'}`)
-                        )
-                      }
-                      title="Mute viewer"
-                      className="text-[var(--text-muted)] hover:text-rose-400 shrink-0"
+                      onClick={() => void handleEndLive(true)}
+                      className="h-11 rounded-xl bg-white/15 text-xs font-bold inline-flex items-center justify-center gap-1.5"
                     >
-                      <ShieldAlert className="w-3.5 h-3.5" />
+                      <VideoOff className="w-4 h-4" /> End & Save Replay
                     </button>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-
-          {/* Gift Drawer */}
-          {giftOpen && !activeRoom.isHost && (
-            <div className="p-3 border-t border-[var(--border-subtle)] bg-[var(--surface-2)] grid grid-cols-4 gap-2">
-              {gifts.map((g) => (
-                <button
-                  key={g.id}
-                  type="button"
-                  onClick={() => void handleSendGift(g)}
-                  className="p-2 rounded-xl bg-[var(--surface-1)] hover:border-[#fe2c55] border border-[var(--border-subtle)] flex flex-col items-center gap-0.5 text-center transition-colors"
-                >
-                  <span className="text-xl">{g.icon}</span>
-                  <span className="text-[11px] font-semibold truncate w-full">{g.name}</span>
-                  <span className="text-[10px] text-amber-400 font-bold">{g.coinCost}c</span>
-                </button>
-              ))}
+                    <button
+                      type="button"
+                      onClick={() => void handleEndLive(false)}
+                      className="h-11 rounded-xl bg-[#fe2c55] text-xs font-bold"
+                    >
+                      End LIVE Now
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           )}
-
-          {/* Chat Input */}
-          <form onSubmit={handleSendChat} className="p-3 border-t border-[var(--border-subtle)] flex items-center gap-2">
-            <input
-              type="text"
-              value={chatText}
-              onChange={(e) => setChatText(e.target.value)}
-              maxLength={300}
-              placeholder="Send a live message..."
-              className="flex-1 h-10 rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] px-3 text-xs focus:outline-none"
-            />
-            {!activeRoom.isHost && (
-              <button
-                type="button"
-                onClick={() => setGiftOpen((v) => !v)}
-                className="h-10 w-10 rounded-xl bg-amber-500/20 text-amber-400 hover:bg-amber-500/30 flex items-center justify-center"
-                aria-label="Send virtual gift"
-              >
-                <Gift className="w-4 h-4" />
-              </button>
-            )}
-            <button
-              type="submit"
-              className="h-10 w-10 rounded-xl bg-[#fe2c55] text-white flex items-center justify-center"
-              aria-label="Send chat"
-            >
-              <Send className="w-4 h-4" />
-            </button>
-          </form>
         </div>
       </div>
     );
   }
 
-  // ── Live Lobby + Go LIVE Form ─────────────────────────────────────────────
+  // ── LIVE LOBBY (Active real LIVE streams + Go LIVE CTA) ────────────────────
   return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-6 py-8 pb-24 lg:pb-12 space-y-8">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight flex items-center gap-2.5">
-            <Radio className="w-7 h-7 text-[#fe2c55]" />
-            ARATRADERS LIVE
-          </h1>
-          <p className="text-sm text-[var(--text-muted)] mt-1">
-            Real-time WebRTC live streaming, interactive chat, PK battles, and creator gifts.
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={onOpenWallet}
-          className="h-10 px-4 rounded-xl bg-[var(--surface-1)] border border-[var(--border-subtle)] text-sm font-semibold inline-flex items-center gap-2 self-start"
-        >
-          <Coins className="w-4 h-4 text-amber-400" />
-          <span>{currentUser?.coinBalance ?? 0} Coins</span>
-        </button>
-      </div>
-
-      {/* Go LIVE Studio Card */}
-      <form
-        onSubmit={handleGoLive}
-        className="rounded-2xl bg-[var(--surface-1)] border border-[var(--border-subtle)] p-5 grid grid-cols-1 md:grid-cols-12 gap-4 items-end"
-      >
-        <div className="md:col-span-6">
-          <label className="block text-xs font-semibold text-[var(--text-muted)] mb-1.5">
-            Stream Title
-          </label>
-          <input
-            type="text"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            maxLength={120}
-            placeholder="e.g., Live Q&A with followers, Music Jam, Market Talk..."
-            className="w-full h-11 rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] px-3.5 text-sm focus:outline-none"
-          />
-        </div>
-        <div className="md:col-span-3">
-          <label className="block text-xs font-semibold text-[var(--text-muted)] mb-1.5">
-            Category
-          </label>
-          <select
-            value={category}
-            onChange={(e) => setCategory(e.target.value)}
-            className="w-full h-11 rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] px-3 text-sm focus:outline-none"
-          >
-            {['General', 'Music', 'Comedy', 'Sports', 'Education', 'Tech', 'Gaming', 'Fashion'].map((c) => (
-              <option key={c} value={c}>
-                {c}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="md:col-span-3">
-          <button
-            type="submit"
-            disabled={starting}
-            className="w-full h-11 rounded-xl bg-[#fe2c55] hover:bg-[#e8264d] disabled:opacity-50 text-white text-sm font-bold inline-flex items-center justify-center gap-2"
-          >
-            <Radio className="w-4 h-4" />
-            {starting ? 'Starting camera...' : 'Go LIVE Now'}
-          </button>
-        </div>
-      </form>
-
-      {/* Active Live Rooms */}
-      <div>
-        <h2 className="text-base font-bold mb-4 flex items-center gap-2">
-          <Users className="w-4 h-4 text-[#fe2c55]" />
-          Active Live Broadcasts ({rooms.length})
-        </h2>
-
-        {rooms.length === 0 ? (
-          <div className="rounded-2xl bg-[var(--surface-1)] border border-[var(--border-subtle)] p-12 text-center space-y-2">
-            <VideoOff className="w-9 h-9 text-[var(--text-muted)] mx-auto" />
-            <p className="text-base font-semibold">No live streams right now</p>
-            <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto">
-              ARATRADERS never simulates fake live broadcasts. Start a real broadcast above using your camera and microphone!
+    <div className="min-h-[100dvh] bg-[var(--surface-0)] text-[var(--text-primary)] pb-24 lg:pb-12">
+      <div className="max-w-5xl mx-auto px-4 sm:px-6 pt-4 space-y-5">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-extrabold tracking-tight flex items-center gap-2">
+              <Radio className="w-5 h-5 text-[#fe2c55]" /> ARATRADERS LIVE
+            </h1>
+            <p className="text-xs text-[var(--text-muted)]">
+              Real-time camera broadcasts, gifts, and PK battles. Zero simulated streams.
             </p>
           </div>
+          <button
+            type="button"
+            onClick={() => {
+              if (!currentUser) onRequireAuth();
+              else setGoLiveOpen(true);
+            }}
+            className="h-10 px-5 rounded-full bg-[#fe2c55] hover:bg-[#e8264d] text-white text-sm font-semibold inline-flex items-center gap-1.5 shrink-0"
+          >
+            <Radio className="w-4 h-4" /> Go LIVE
+          </button>
+        </div>
+
+        {rooms.length === 0 ? (
+          <div className="py-20 px-6 rounded-2xl bg-[var(--surface-1)] text-center space-y-4">
+            <Radio className="w-10 h-10 text-[var(--text-muted)] opacity-45 mx-auto" />
+            <div className="space-y-1">
+              <h2 className="text-base font-bold">No creators are LIVE right now</h2>
+              <p className="text-sm text-[var(--text-muted)] max-w-sm mx-auto">
+                Start a real broadcast with your camera and mic to appear here instantly.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (!currentUser) onRequireAuth();
+                else setGoLiveOpen(true);
+              }}
+              className="h-11 px-7 rounded-full bg-[#fe2c55] text-white text-sm font-semibold inline-flex items-center gap-2"
+            >
+              <Radio className="w-4 h-4" /> Start LIVE stream
+            </button>
+          </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
             {rooms.map((room) => (
               <button
                 key={room.id}
                 type="button"
                 onClick={() => setActiveRoom(room)}
-                className="text-left rounded-2xl bg-[var(--surface-1)] border border-[var(--border-subtle)] hover:border-[#fe2c55]/60 p-4 space-y-3 transition-colors"
+                className="relative aspect-[3/4] rounded-2xl overflow-hidden bg-zinc-950 text-left p-3 flex flex-col justify-between group"
               >
-                <div className="flex items-center justify-between">
-                  <span className="px-2 py-0.5 rounded-md bg-[#fe2c55] text-white text-[11px] font-bold">
+                <div className="flex items-center justify-between gap-1.5 z-10">
+                  <span className="px-2 py-0.5 rounded bg-[#fe2c55] text-white text-[10px] font-extrabold">
                     LIVE
                   </span>
-                  <span className="text-xs text-[var(--text-muted)] flex items-center gap-1 tabular-nums">
-                    <Eye className="w-3.5 h-3.5" /> {room.viewerCount} watching
+                  <span className="px-2 py-0.5 rounded bg-black/55 text-white text-[10px] font-semibold tabular-nums">
+                    {formatCompactCount(room.viewerCount)} watching
                   </span>
                 </div>
-                <div className="flex items-center gap-3">
-                  <Avatar src={room.host.avatarUrl} name={room.host.displayName} size="md" />
-                  <div className="min-w-0">
-                    <p className="text-sm font-bold truncate">{room.title}</p>
-                    <p className="text-xs text-[var(--text-muted)] truncate">
-                      @{room.host.username} · {room.category}
-                    </p>
+                <div className="z-10 space-y-1.5">
+                  <p className="text-sm font-bold text-white line-clamp-2">{room.title}</p>
+                  <div className="flex items-center gap-1.5">
+                    <Avatar src={room.host.avatarUrl} name={room.host.displayName} size="xs" />
+                    <span className="text-xs text-white/80 truncate">@{room.host.username}</span>
                   </div>
                 </div>
+                <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/20 to-black/30" />
               </button>
             ))}
           </div>
         )}
       </div>
+
+      {/* Go LIVE Setup Modal */}
+      {goLiveOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={() => setGoLiveOpen(false)}
+        >
+          <form
+            onSubmit={handleGoLive}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-[var(--surface-0)] p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-bold">Start LIVE Broadcast</h2>
+              <button type="button" onClick={() => setGoLiveOpen(false)}>
+                <X className="w-5 h-5 text-[var(--text-muted)]" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[var(--text-muted)] mb-1">
+                Stream title
+              </label>
+              <input
+                type="text"
+                required
+                minLength={2}
+                maxLength={100}
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="What are you streaming today?"
+                className="w-full h-11 rounded-xl bg-[var(--surface-1)] border border-[var(--border-subtle)] px-3.5 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[var(--text-muted)] mb-1">
+                Category
+              </label>
+              <select
+                value={category}
+                onChange={(e) => setCategory(e.target.value)}
+                className="w-full h-11 rounded-xl bg-[var(--surface-1)] border border-[var(--border-subtle)] px-3.5 text-sm"
+              >
+                {['General', 'Music', 'Gaming', 'Education', 'Talk', 'Sports', 'Tech'].map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <button
+              type="submit"
+              disabled={starting}
+              className="w-full h-12 rounded-full bg-[#fe2c55] hover:bg-[#e8264d] disabled:opacity-50 text-white text-sm font-bold inline-flex items-center justify-center gap-2"
+            >
+              <UserPlus className="w-4 h-4 hidden" />
+              {starting ? 'Starting camera...' : 'Go LIVE Now'}
+            </button>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

@@ -5,16 +5,19 @@ import {
   Coins,
   Compass,
   Home,
+  LayoutGrid,
   MessageSquare,
   Moon,
   Plus,
   Radio,
   Search,
+  Settings,
   Shield,
   Sun,
   Upload,
   User,
   Users,
+  Users2,
   X,
 } from 'lucide-react';
 import { AccountSettingsModal } from './components/AccountSettingsModal';
@@ -28,6 +31,8 @@ import { InboxView } from './components/InboxView';
 import { LiveView } from './components/LiveView';
 import { MessagesView } from './components/MessagesView';
 import { ProfileView } from './components/ProfileView';
+import { SearchView } from './components/SearchView';
+import { SettingsView } from './components/SettingsView';
 import { UploadStudio } from './components/UploadStudio';
 import { VideoFeed } from './components/VideoFeed';
 import { WalletModal } from './components/WalletModal';
@@ -39,15 +44,25 @@ import type { AppView, PublicUser, VideoItem } from './types';
 export default function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
-      return localStorage.getItem('aratraders_theme') === 'light' ? 'light' : 'dark';
+      return localStorage.getItem('aratraders_theme') === 'dark' ? 'dark' : 'light';
     } catch {
-      return 'dark';
+      return 'light';
+    }
+  });
+
+  const [dataSaver, setDataSaver] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('aratraders_data_saver') === '1';
+    } catch {
+      return false;
     }
   });
 
   const [view, setView] = useState<AppView>('foryou');
+  const [prevView, setPrevView] = useState<AppView>('foryou');
   const [profileUsername, setProfileUsername] = useState<string | null>(null);
   const [exploreTag, setExploreTag] = useState<string>('');
+  const [searchPrefill, setSearchPrefill] = useState<string>('');
 
   const [currentUser, setCurrentUser] = useState<PublicUser | null>(null);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -83,6 +98,14 @@ export default function App() {
     }, 3400);
   }, []);
 
+  const navigateTo = useCallback(
+    (next: AppView) => {
+      setPrevView(view);
+      setView(next);
+    },
+    [view]
+  );
+
   // Apply dark / light theme class on html root
   useEffect(() => {
     const root = document.documentElement;
@@ -95,8 +118,24 @@ export default function App() {
     }
   }, [theme]);
 
-  // Boot session + platform announcements
+  // Persist data saver setting
   useEffect(() => {
+    try {
+      localStorage.setItem('aratraders_data_saver', dataSaver ? '1' : '0');
+    } catch {
+      // ignore storage failure
+    }
+  }, [dataSaver]);
+
+  // Boot session + announcements + shared profile URL param (?u=username)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const sharedUser = params.get('u');
+    if (sharedUser) {
+      setProfileUsername(sharedUser.replace(/^@/, ''));
+      setView('profile');
+    }
+
     api
       .getMe()
       .then((res) => {
@@ -145,7 +184,7 @@ export default function App() {
         const text =
           typeof ev.text === 'string' && ev.text
             ? ev.text
-            : 'You have a new notification on Aratraders.';
+            : 'You have a new notification on ARATRADERS.';
         showToast(text);
         if (
           typeof window !== 'undefined' &&
@@ -212,8 +251,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (view === 'foryou' || view === 'following') {
-      void refreshFeed(view);
+    if (view === 'foryou') {
+      void refreshFeed('foryou');
+    } else if (view === 'following' || view === 'friends') {
+      void refreshFeed('following');
     }
   }, [view, currentUser?.id, refreshFeed]);
 
@@ -261,7 +302,12 @@ export default function App() {
 
   const openProfile = (username: string) => {
     setProfileUsername(username);
-    setView('profile');
+    navigateTo('profile');
+  };
+
+  const openSearch = (prefill = '') => {
+    setSearchPrefill(prefill);
+    navigateTo('search');
   };
 
   const openVideoInFeed = (target: VideoItem, sourceList: VideoItem[]) => {
@@ -295,7 +341,10 @@ export default function App() {
     showToast('Signed out.');
   };
 
-  const isFeedView = view === 'foryou' || view === 'following';
+  const isFeedView = view === 'foryou' || view === 'following' || view === 'friends';
+  const hideMobileBottomBar = view === 'upload' || view === 'search' || view === 'settings';
+  const isDarkBottomBar = isFeedView || view === 'live';
+  const totalInboxUnread = unreadCount + unreadMessages;
 
   const navItems: Array<{
     id: AppView;
@@ -305,14 +354,17 @@ export default function App() {
   }> = [
     { id: 'foryou', label: 'For You', icon: Home },
     { id: 'following', label: 'Following', icon: Users },
-    { id: 'live', label: 'LIVE', icon: Radio },
+    { id: 'friends', label: 'Friends', icon: Users2 },
     { id: 'explore', label: 'Explore', icon: Compass },
+    { id: 'search', label: 'Search', icon: Search },
+    { id: 'live', label: 'LIVE', icon: Radio },
     { id: 'upload', label: 'Create', icon: Upload },
     { id: 'messages', label: 'Messages', icon: MessageSquare, badge: unreadMessages },
     { id: 'inbox', label: 'Inbox', icon: Bell, badge: unreadCount },
     { id: 'creator', label: 'Creator Studio', icon: BarChart3 },
     ...(canShowAdminNav ? [{ id: 'admin' as AppView, label: 'Admin Panel', icon: Shield }] : []),
-    { id: 'profile', label: 'Profile', icon: User },
+    { id: 'profile', label: 'Me', icon: User },
+    { id: 'settings', label: 'Settings', icon: Settings },
   ];
 
   return (
@@ -356,9 +408,10 @@ export default function App() {
                       setProfileUsername(currentUser?.username || null);
                     }
                     if (item.id === 'messages') setUnreadMessages(0);
-                    setView(item.id);
+                    if (item.id === 'search') setSearchPrefill('');
+                    navigateTo(item.id);
                   }}
-                  className={`w-full min-h-[42px] px-3 rounded-xl flex items-center justify-between text-sm font-semibold transition-colors whitespace-nowrap ${
+                  className={`w-full min-h-[40px] px-3 rounded-xl flex items-center justify-between text-sm font-semibold transition-colors whitespace-nowrap ${
                     active
                       ? 'bg-[var(--surface-2)] text-[#fe2c55]'
                       : 'text-[var(--text-muted)] hover:bg-[var(--surface-1)] hover:text-[var(--text-primary)]'
@@ -383,7 +436,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setWalletOpen(true)}
-            className="w-full h-10 px-3 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/25 flex items-center justify-between text-xs font-semibold text-amber-400 transition-colors"
+            className="w-full h-10 px-3 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/25 flex items-center justify-between text-xs font-semibold text-amber-500 dark:text-amber-400 transition-colors"
           >
             <span className="inline-flex items-center gap-2">
               <Coins className="w-4 h-4" />
@@ -421,122 +474,52 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Mobile Compact Top Header */}
-      <header className="lg:hidden fixed top-0 inset-x-0 z-30 h-12 px-3 bg-[var(--surface-0)]/90 backdrop-blur-md border-b border-[var(--border-subtle)] flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setView('live')}
-            className={`px-2 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 ${
-              view === 'live'
-                ? 'bg-[#fe2c55] text-white'
-                : 'bg-[var(--surface-1)] text-[#fe2c55] border border-[var(--border-subtle)]'
-            }`}
-          >
-            <Radio className="w-3 h-3" /> LIVE
-          </button>
-          <button
-            type="button"
-            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-            aria-label="Toggle theme"
-            className="w-8 h-8 rounded-lg bg-[var(--surface-1)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--text-primary)]"
-          >
-            {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-          </button>
-        </div>
-
-        <div className="flex items-center gap-4">
-          <button
-            type="button"
-            onClick={() => setView('following')}
-            className={`text-xs font-bold transition-colors ${
-              view === 'following'
-                ? 'text-[var(--text-primary)] border-b-2 border-[#fe2c55] pb-0.5'
-                : 'text-[var(--text-muted)]'
-            }`}
-          >
-            Following
-          </button>
-          <button
-            type="button"
-            onClick={() => setView('foryou')}
-            className={`text-xs font-bold transition-colors ${
-              view === 'foryou'
-                ? 'text-[var(--text-primary)] border-b-2 border-[#fe2c55] pb-0.5'
-                : 'text-[var(--text-muted)]'
-            }`}
-          >
-            For You
-          </button>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setWalletOpen(true)}
-            aria-label="Wallet"
-            className="w-8 h-8 rounded-lg bg-amber-500/15 text-amber-400 flex items-center justify-center"
-          >
-            <Coins className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setView('explore')}
-            aria-label="Search"
-            className="w-8 h-8 rounded-lg bg-[var(--surface-1)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--text-primary)]"
-          >
-            <Search className="w-4 h-4" />
-          </button>
-        </div>
-      </header>
-
-      {/* Main Content Stage */}
-      <main className="flex-1 lg:pl-[244px] min-w-0 pt-12 lg:pt-0">
+      {/* Main Content Stage — edge-to-edge on mobile, sidebar-offset on desktop */}
+      <main className="flex-1 lg:pl-[244px] min-w-0">
         {isFeedView && (
-          <div className="-mt-12 lg:mt-0">
-            <VideoFeed
-              videos={feedVideos}
-              loading={feedLoading}
-              feedMode={view}
-              currentUser={currentUser}
-              muted={muted}
-              announcements={announcements}
-              onToggleMute={() => setMuted((prev) => !prev)}
-              onRequireAuth={() => setAuthModalOpen(true)}
-              onOpenComments={(v) => setCommentsVideo(v)}
-              onOpenProfile={openProfile}
-              onSelectHashtag={(tag) => {
-                setExploreTag(tag);
-                setView('explore');
-              }}
-              onStartUpload={() => {
-                if (!currentUser) setAuthModalOpen(true);
-                else setView('upload');
-              }}
-              onStartRemix={(video, mode) => {
-                if (!currentUser) {
-                  setAuthModalOpen(true);
-                  return;
-                }
-                setRemixSource({ video, mode });
-                setView('upload');
-              }}
-              onReplyToStory={(authorId, initialText) => {
-                setPendingMessageTarget({ userId: authorId, initialText });
-                setView('messages');
-              }}
-              onOpenWallet={() => setWalletOpen(true)}
-              onAiReorder={handleAiReorder}
-              onVideoUpdated={handleVideoUpdated}
-              onAuthorFollowChanged={handleAuthorFollowChanged}
-              onVideoDeleted={handleVideoDeleted}
-              onAuthorHidden={handleAuthorHidden}
-              onUserCoinsUpdated={(coinBalance) =>
-                setCurrentUser((prev) => (prev ? { ...prev, coinBalance } : prev))
+          <VideoFeed
+            videos={feedVideos}
+            loading={feedLoading}
+            feedMode={view}
+            currentUser={currentUser}
+            muted={muted}
+            dataSaver={dataSaver}
+            announcements={announcements}
+            onSwitchFeedMode={(mode) => setView(mode)}
+            onOpenLive={() => navigateTo('live')}
+            onOpenSearch={() => openSearch('')}
+            onToggleMute={() => setMuted((prev) => !prev)}
+            onRequireAuth={() => setAuthModalOpen(true)}
+            onOpenComments={(v) => setCommentsVideo(v)}
+            onOpenProfile={openProfile}
+            onSelectHashtag={(tag) => openSearch(`#${tag}`)}
+            onStartUpload={() => {
+              if (!currentUser) setAuthModalOpen(true);
+              else navigateTo('upload');
+            }}
+            onStartRemix={(video, mode) => {
+              if (!currentUser) {
+                setAuthModalOpen(true);
+                return;
               }
-              onNotify={showToast}
-            />
-          </div>
+              setRemixSource({ video, mode });
+              navigateTo('upload');
+            }}
+            onReplyToStory={(authorId, initialText) => {
+              setPendingMessageTarget({ userId: authorId, initialText });
+              navigateTo('messages');
+            }}
+            onOpenWallet={() => setWalletOpen(true)}
+            onAiReorder={handleAiReorder}
+            onVideoUpdated={handleVideoUpdated}
+            onAuthorFollowChanged={handleAuthorFollowChanged}
+            onVideoDeleted={handleVideoDeleted}
+            onAuthorHidden={handleAuthorHidden}
+            onUserCoinsUpdated={(coinBalance) =>
+              setCurrentUser((prev) => (prev ? { ...prev, coinBalance } : prev))
+            }
+            onNotify={showToast}
+          />
         )}
 
         {view === 'live' && (
@@ -557,10 +540,23 @@ export default function App() {
             initialTag={exploreTag}
             onSelectVideo={openVideoInFeed}
             onOpenProfile={openProfile}
+            onOpenSearch={(prefill) => {
+              setExploreTag('');
+              openSearch(prefill || '');
+            }}
             onStartUpload={() => {
               if (!currentUser) setAuthModalOpen(true);
-              else setView('upload');
+              else navigateTo('upload');
             }}
+          />
+        )}
+
+        {view === 'search' && (
+          <SearchView
+            initialQuery={searchPrefill}
+            onBack={() => setView(prevView === 'search' ? 'foryou' : prevView)}
+            onSelectVideo={openVideoInFeed}
+            onOpenProfile={openProfile}
           />
         )}
 
@@ -569,6 +565,7 @@ export default function App() {
             currentUser={currentUser}
             remixSource={remixSource}
             onClearRemixSource={() => setRemixSource(null)}
+            onClose={() => setView(prevView === 'upload' ? 'foryou' : prevView)}
             onRequireAuth={() => setAuthModalOpen(true)}
             onUploaded={(newVideo) => {
               setRemixSource(null);
@@ -602,11 +599,19 @@ export default function App() {
         {view === 'inbox' && (
           <InboxView
             currentUser={currentUser}
+            unreadMessages={unreadMessages}
             onRequireAuth={() => setAuthModalOpen(true)}
             onOpenProfile={openProfile}
             onOpenVideoById={(id) => void openVideoById(id)}
-            onOpenMessages={() => setView('messages')}
-            onOpenLive={() => setView('live')}
+            onOpenMessages={() => {
+              setUnreadMessages(0);
+              navigateTo('messages');
+            }}
+            onReplyToStory={(authorId, initialText) => {
+              setPendingMessageTarget({ userId: authorId, initialText });
+              navigateTo('messages');
+            }}
+            onOpenLive={() => navigateTo('live')}
             onUnreadCleared={() => setUnreadCount(0)}
             onNotify={showToast}
           />
@@ -632,126 +637,184 @@ export default function App() {
         )}
 
         {view === 'profile' && (
-          <div className="space-y-4">
-            {/* Mobile quick links to Creator Studio & Admin when viewing own profile */}
-            {currentUser && (!profileUsername || profileUsername === currentUser.username) && (
-              <div className="lg:hidden max-w-5xl mx-auto px-4 pt-4 flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setView('creator')}
-                  className="flex-1 h-9 rounded-xl bg-[var(--surface-1)] border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5"
-                >
-                  <BarChart3 className="w-3.5 h-3.5 text-[#fe2c55]" /> Creator Studio
-                </button>
-                {canShowAdminNav && (
-                  <button
-                    type="button"
-                    onClick={() => setView('admin')}
-                    className="flex-1 h-9 rounded-xl bg-[var(--surface-1)] border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5"
-                  >
-                    <Shield className="w-3.5 h-3.5 text-[#fe2c55]" /> Admin Panel
-                  </button>
-                )}
-              </div>
-            )}
-            <ProfileView
-              username={profileUsername}
-              currentUser={currentUser}
-              onRequireAuth={() => setAuthModalOpen(true)}
-              onSelectVideo={openVideoInFeed}
-              onStartUpload={() => setView('upload')}
-              onMessageUser={(userId) => {
-                setPendingMessageTarget({ userId });
-                setView('messages');
-              }}
-              onOpenSettings={() => setSettingsOpen(true)}
-              onOpenWallet={() => setWalletOpen(true)}
-              onCurrentUserUpdated={(u) => setCurrentUser(u)}
-              onLogout={() => void handleLogout()}
-              onNotify={showToast}
-            />
-          </div>
+          <ProfileView
+            username={profileUsername}
+            currentUser={currentUser}
+            canShowAdmin={canShowAdminNav}
+            onBack={() => setView(prevView === 'profile' ? 'foryou' : prevView)}
+            onRequireAuth={() => setAuthModalOpen(true)}
+            onSelectVideo={openVideoInFeed}
+            onStartUpload={() => {
+              if (!currentUser) setAuthModalOpen(true);
+              else navigateTo('upload');
+            }}
+            onOpenExplore={() => navigateTo('explore')}
+            onOpenCreatorStudio={() => navigateTo('creator')}
+            onOpenAdmin={() => navigateTo('admin')}
+            onOpenSettingsPage={() => navigateTo('settings')}
+            onMessageUser={(userId) => {
+              setPendingMessageTarget({ userId });
+              navigateTo('messages');
+            }}
+            onOpenWallet={() => setWalletOpen(true)}
+            onCurrentUserUpdated={(u) => setCurrentUser(u)}
+            onNotify={showToast}
+          />
+        )}
+
+        {view === 'settings' && (
+          <SettingsView
+            currentUser={currentUser}
+            theme={theme}
+            dataSaver={dataSaver}
+            canShowAdmin={canShowAdminNav}
+            onBack={() => setView(prevView === 'settings' ? 'profile' : prevView)}
+            onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            onToggleDataSaver={() => {
+              setDataSaver((prev) => {
+                const next = !prev;
+                showToast(next ? 'Data Saver enabled.' : 'Data Saver disabled.');
+                return next;
+              });
+            }}
+            onOpenAccountSecurity={() => {
+              if (!currentUser) setAuthModalOpen(true);
+              else setSettingsOpen(true);
+            }}
+            onOpenWallet={() => setWalletOpen(true)}
+            onOpenCreatorStudio={() => navigateTo('creator')}
+            onOpenAdmin={() => navigateTo('admin')}
+            onSwitchAccount={() => setAuthModalOpen(true)}
+            onLogout={() => void handleLogout()}
+            onNotify={showToast}
+          />
         )}
       </main>
 
-      {/* Mobile Fixed Bottom Tab Bar */}
-      <nav
-        aria-label="Mobile navigation"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-[var(--surface-0)]/95 backdrop-blur-md border-t border-[var(--border-subtle)] pb-safe"
-      >
-        <div className="grid grid-cols-5 items-center h-14">
-          <button
-            type="button"
-            onClick={() => setView('foryou')}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
-              isFeedView ? 'text-[#fe2c55]' : 'text-[var(--text-muted)]'
-            }`}
-          >
-            <Home className="w-5 h-5" />
-            <span className="text-[10px] font-medium">Home</span>
-          </button>
+      {/* Authentic 5-Tab TikTok Mobile Bottom Bar: Home | Explore | + | Inbox | Me */}
+      {!hideMobileBottomBar && (
+        <nav
+          aria-label="Mobile navigation"
+          className={`lg:hidden fixed bottom-0 inset-x-0 z-40 pb-safe transition-colors ${
+            isDarkBottomBar
+              ? 'bg-black text-white border-t border-white/10'
+              : 'bg-[var(--surface-0)] text-[var(--text-primary)] border-t border-[var(--border-subtle)]'
+          }`}
+        >
+          <div className="grid grid-cols-5 items-center h-14">
+            <button
+              type="button"
+              onClick={() => setView('foryou')}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
+                isFeedView
+                  ? isDarkBottomBar
+                    ? 'text-white'
+                    : 'text-[var(--text-primary)]'
+                  : isDarkBottomBar
+                    ? 'text-white/55'
+                    : 'text-[var(--text-muted)]'
+              }`}
+            >
+              <Home className={`w-5 h-5 ${isFeedView ? 'stroke-[2.4]' : 'stroke-[1.9]'}`} />
+              <span className={`text-[10px] ${isFeedView ? 'font-bold' : 'font-medium'}`}>Home</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setUnreadMessages(0);
-              setView('messages');
-            }}
-            className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
-              view === 'messages' ? 'text-[#fe2c55]' : 'text-[var(--text-muted)]'
-            }`}
-          >
-            <MessageSquare className="w-5 h-5" />
-            <span className="text-[10px] font-medium">Chat</span>
-            {unreadMessages > 0 && (
-              <span className="absolute top-1.5 right-4 text-[10px] font-bold text-[#fe2c55] tabular-nums">
-                {unreadMessages > 9 ? '9+' : unreadMessages}
+            <button
+              type="button"
+              onClick={() => setView('explore')}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
+                view === 'explore'
+                  ? isDarkBottomBar
+                    ? 'text-white'
+                    : 'text-[var(--text-primary)]'
+                  : isDarkBottomBar
+                    ? 'text-white/55'
+                    : 'text-[var(--text-muted)]'
+              }`}
+            >
+              <LayoutGrid
+                className={`w-5 h-5 ${view === 'explore' ? 'stroke-[2.4]' : 'stroke-[1.9]'}`}
+              />
+              <span className={`text-[10px] ${view === 'explore' ? 'font-bold' : 'font-medium'}`}>
+                Explore
               </span>
-            )}
-          </button>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setView('upload')}
-            aria-label="Create video"
-            className="min-h-[44px] flex items-center justify-center"
-          >
-            <span className="w-11 h-8 rounded-lg bg-[#fe2c55] text-white flex items-center justify-center shadow-sm active:scale-95 transition-transform">
-              <Plus className="w-5 h-5 stroke-[2.5]" />
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setView('inbox')}
-            className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
-              view === 'inbox' ? 'text-[#fe2c55]' : 'text-[var(--text-muted)]'
-            }`}
-          >
-            <Bell className="w-5 h-5" />
-            <span className="text-[10px] font-medium">Inbox</span>
-            {unreadCount > 0 && (
-              <span className="absolute top-1.5 right-4 text-[10px] font-bold text-[#fe2c55] tabular-nums">
-                {unreadCount > 9 ? '9+' : unreadCount}
+            <button
+              type="button"
+              onClick={() => navigateTo('upload')}
+              aria-label="Create video"
+              className="min-h-[44px] flex items-center justify-center"
+            >
+              <span
+                className={`tiktok-plus-btn w-10 h-7 flex items-center justify-center active:scale-95 transition-transform ${
+                  isDarkBottomBar
+                    ? 'bg-white text-black'
+                    : 'bg-black text-white dark:bg-white dark:text-black'
+                }`}
+              >
+                <Plus className="w-5 h-5 stroke-[2.8]" />
               </span>
-            )}
-          </button>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setProfileUsername(currentUser?.username || null);
-              setView('profile');
-            }}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
-              view === 'profile' ? 'text-[#fe2c55]' : 'text-[var(--text-muted)]'
-            }`}
-          >
-            <User className="w-5 h-5" />
-            <span className="text-[10px] font-medium">Profile</span>
-          </button>
-        </div>
-      </nav>
+            <button
+              type="button"
+              onClick={() => setView('inbox')}
+              className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
+                view === 'inbox' || view === 'messages'
+                  ? isDarkBottomBar
+                    ? 'text-white'
+                    : 'text-[var(--text-primary)]'
+                  : isDarkBottomBar
+                    ? 'text-white/55'
+                    : 'text-[var(--text-muted)]'
+              }`}
+            >
+              <span className="relative inline-flex items-center justify-center">
+                <MessageSquare
+                  className={`w-5 h-5 ${
+                    view === 'inbox' || view === 'messages' ? 'stroke-[2.4]' : 'stroke-[1.9]'
+                  }`}
+                />
+                {totalInboxUnread > 0 && (
+                  <span className="absolute -top-1.5 -right-3 min-w-[18px] h-[16px] px-1 rounded-full bg-[#fe2c55] text-white text-[10px] font-bold flex items-center justify-center tabular-nums leading-none">
+                    {totalInboxUnread > 99 ? '99+' : totalInboxUnread}
+                  </span>
+                )}
+              </span>
+              <span
+                className={`text-[10px] ${
+                  view === 'inbox' || view === 'messages' ? 'font-bold' : 'font-medium'
+                }`}
+              >
+                Inbox
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setProfileUsername(currentUser?.username || null);
+                setView('profile');
+              }}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
+                view === 'profile'
+                  ? isDarkBottomBar
+                    ? 'text-white'
+                    : 'text-[var(--text-primary)]'
+                  : isDarkBottomBar
+                    ? 'text-white/55'
+                    : 'text-[var(--text-muted)]'
+              }`}
+            >
+              <User className={`w-5 h-5 ${view === 'profile' ? 'stroke-[2.4]' : 'stroke-[1.9]'}`} />
+              <span className={`text-[10px] ${view === 'profile' ? 'font-bold' : 'font-medium'}`}>
+                Me
+              </span>
+            </button>
+          </div>
+        </nav>
+      )}
 
       {/* Modals & Drawers */}
       <AuthModal
@@ -798,7 +861,7 @@ export default function App() {
 
       {/* Toast Feedback */}
       {toast && (
-        <div className="fixed top-14 lg:top-5 right-4 z-50 max-w-xs bg-[var(--surface-1)] border border-[var(--border-subtle)] text-[var(--text-primary)] text-sm px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3">
+        <div className="fixed top-4 right-4 z-[70] max-w-xs bg-[var(--surface-1)] border border-[var(--border-subtle)] text-[var(--text-primary)] text-sm px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3">
           <span className="flex-1">{toast}</span>
           <button
             type="button"

@@ -270,11 +270,14 @@ export interface HashtagStat {
 export type AppView =
   | 'foryou'
   | 'following'
+  | 'friends'
   | 'live'
   | 'explore'
+  | 'search'
   | 'upload'
   | 'messages'
   | 'inbox'
   | 'creator'
   | 'admin'
+  | 'settings'
   | 'profile';

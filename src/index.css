@@ -1,27 +1,28 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   :root,
-  html.dark {
+  html.light {
     --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
     --font-body: 'DM Sans', system-ui, -apple-system, sans-serif;
+    --surface-0: #ffffff;
+    --surface-1: #f5f5f7;
+    --surface-2: #eceef2;
+    --border-subtle: rgba(15, 23, 42, 0.09);
+    --text-primary: #111827;
+    --text-muted: #6b7280;
+    color-scheme: light;
+  }
+
+  html.dark {
     --surface-0: #09090b;
-    --surface-1: #121216;
-    --surface-2: #1c1c22;
+    --surface-1: #141418;
+    --surface-2: #1f1f26;
     --border-subtle: rgba(255, 255, 255, 0.1);
     --text-primary: #fafafa;
     --text-muted: #a1a1aa;
     color-scheme: dark;
-  }
-
-  html.light {
-    --surface-0: #f8f9fb;
-    --surface-1: #ffffff;
-    --surface-2: #eef0f4;
-    --border-subtle: rgba(15, 23, 42, 0.11);
-    --text-primary: #0f172a;
-    --text-muted: #475569;
-    color-scheme: light;
   }
 
   html,
@@ -30,7 +31,7 @@
     color: var(--text-primary);
     font-family: var(--font-body);
     overflow-x: hidden;
-    transition: background-color 180ms ease, color 180ms ease;
+    -webkit-tap-highlight-color: transparent;
   }
 
   h1,
@@ -51,6 +52,18 @@
 
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* TikTok-style layered + button */
+.tiktok-plus-btn {
+  position: relative;
+  width: 44px;
+  height: 30px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: -3px 0 0 #25f4ee, 3px 0 0 #fe2c55;
 }
 
 @keyframes heart-burst {
@@ -89,9 +102,32 @@
   animation: spin-slow 6s linear infinite;
 }
 
+@keyframes gift-pop {
+  0% {
+    opacity: 0;
+    transform: translateX(-24px) scale(0.92);
+  }
+  15% {
+    opacity: 1;
+    transform: translateX(0) scale(1.03);
+  }
+  30% {
+    transform: translateX(0) scale(1);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+.animate-gift-pop {
+  animation: gift-pop 340ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-disc,
-  .animate-heart-burst {
+  .animate-heart-burst,
+  .animate-gift-pop {
     animation: none;
   }
 }
