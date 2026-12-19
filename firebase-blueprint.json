@@ -1,1061 +1,116 @@
 {
   "entities": {
-    "UserCardProfile": {
-      "title": "UserCardProfile",
-      "description": "Cloud-synced SafeWallet card tier, billing cycle, and summary balance per authenticated user.",
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public creator profile stored in Firestore without PII.",
       "type": "object",
       "properties": {
-        "uid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "walletAddress": {
-          "type": "string",
-          "minLength": 42,
-          "maxLength": 64,
-          "pattern": "^0x[a-fA-F0-9]{40}$"
-        },
-        "planTier": {
-          "type": "string",
-          "enum": ["starter", "pro_vip", "premium_vip"],
-          "maxLength": 24
-        },
-        "billingCycle": {
-          "type": "string",
-          "enum": ["free", "monthly", "yearly", "founder"],
-          "maxLength": 24
-        },
-        "planExpiresAt": {
-          "type": "number"
-        },
-        "cardsCount": {
-          "type": "number"
-        },
-        "totalUsdBalance": {
-          "type": "number"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_.]+$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 48 },
+        "bio": { "type": "string", "maxLength": 180 },
+        "avatarUrl": { "type": "string", "maxLength": 512 },
+        "coverUrl": { "type": "string", "maxLength": 512 },
+        "verified": { "type": "boolean" },
+        "role": { "type": "string", "enum": ["user", "creator", "moderator", "admin", "super_admin"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "uid",
-        "walletAddress",
-        "planTier",
-        "billingCycle",
-        "cardsCount",
-        "totalUsdBalance",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["uid", "username", "displayName", "bio", "verified", "role", "createdAt", "updatedAt"]
     },
-    "SafeWalletCardSnapshot": {
-      "title": "SafeWalletCardSnapshot",
-      "description": "Persistent cloud backup of an individual SafeWallet USD Card (never stores raw PIN/CVC).",
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Owner-isolated PII and security preferences.",
       "type": "object",
       "properties": {
-        "cardId": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 64,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "ownerUid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "ownerWallet": {
-          "type": "string",
-          "minLength": 42,
-          "maxLength": 64,
-          "pattern": "^0x[a-fA-F0-9]{40}$"
-        },
-        "cardholderName": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 40
-        },
-        "cardNumber": {
-          "type": "string",
-          "minLength": 16,
-          "maxLength": 16,
-          "pattern": "^SW88[0-9]{12}$"
-        },
-        "maskedPan": {
-          "type": "string",
-          "minLength": 8,
-          "maxLength": 32
-        },
-        "last4": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 8
-        },
-        "expiryMonth": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 2,
-          "pattern": "^(0[1-9]|1[0-2])$"
-        },
-        "expiryYear": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 2,
-          "pattern": "^[0-9]{2}$"
-        },
-        "planTier": {
-          "type": "string",
-          "enum": ["starter", "pro_vip", "premium_vip"],
-          "maxLength": 24
-        },
-        "theme": {
-          "type": "string",
-          "enum": ["obsidian_gold", "emerald_sovereign", "platinum_carbon", "royal_amethyst"],
-          "maxLength": 32
-        },
-        "balanceUsd": {
-          "type": "number"
-        },
-        "frozen": {
-          "type": "boolean"
-        },
-        "dailyLimitUsd": {
-          "type": "number"
-        },
-        "monthlyLimitUsd": {
-          "type": "number"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "twoFactorEnabled": { "type": "boolean" },
+        "privateAccount": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "cardId",
-        "ownerUid",
-        "ownerWallet",
-        "cardholderName",
-        "maskedPan",
-        "last4",
-        "planTier",
-        "theme",
-        "balanceUsd",
-        "frozen",
-        "dailyLimitUsd",
-        "monthlyLimitUsd",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["uid", "email", "twoFactorEnabled", "privateAccount", "updatedAt"]
     },
-    "CardDirectoryEntry": {
-      "title": "CardDirectoryEntry",
-      "description": "Global non-PII routing entry keyed by exact SW88 card number so cross-version transfers always resolve.",
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "RBAC admin registry controlled exclusively by super admins.",
       "type": "object",
       "properties": {
-        "cardNumberId": {
-          "type": "string",
-          "minLength": 16,
-          "maxLength": 16,
-          "pattern": "^SW88[0-9]{12}$"
-        },
-        "cardId": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 64,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "ownerUid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "ownerWallet": {
-          "type": "string",
-          "minLength": 42,
-          "maxLength": 64,
-          "pattern": "^0x[a-fA-F0-9]{40}$"
-        },
-        "cardholderLabel": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 40
-        },
-        "maskedPan": {
-          "type": "string",
-          "minLength": 8,
-          "maxLength": 32
-        },
-        "last4": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 8
-        },
-        "planTier": {
-          "type": "string",
-          "enum": ["starter", "pro_vip", "premium_vip"],
-          "maxLength": 24
-        },
-        "theme": {
-          "type": "string",
-          "enum": ["obsidian_gold", "emerald_sovereign", "platinum_carbon", "royal_amethyst"],
-          "maxLength": 32
-        },
-        "active": {
-          "type": "boolean"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["moderator", "admin", "super_admin"] },
+        "assignedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "cardNumberId",
-        "cardId",
-        "ownerUid",
-        "ownerWallet",
-        "cardholderLabel",
-        "maskedPan",
-        "last4",
-        "planTier",
-        "theme",
-        "active",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["uid", "role", "assignedBy", "createdAt"]
     },
-    "CardTransferRecord": {
-      "title": "CardTransferRecord",
-      "description": "Immutable cross-version card-to-card USD transfer ledger receipt.",
+    "LiveRoom": {
+      "title": "LiveRoom",
+      "description": "Real-time live streaming room metadata and state.",
       "type": "object",
       "properties": {
-        "transferId": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 64,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "fromUid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "toUid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "fromWallet": {
-          "type": "string",
-          "minLength": 42,
-          "maxLength": 64,
-          "pattern": "^0x[a-fA-F0-9]{40}$"
-        },
-        "toWallet": {
-          "type": "string",
-          "minLength": 42,
-          "maxLength": 64,
-          "pattern": "^0x[a-fA-F0-9]{40}$"
-        },
-        "fromCardId": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 64,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "fromCardLast4": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 8
-        },
-        "toCardId": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 64,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "toCardNumber": {
-          "type": "string",
-          "minLength": 16,
-          "maxLength": 16,
-          "pattern": "^SW88[0-9]{12}$"
-        },
-        "toCardLast4": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 8
-        },
-        "grossUsd": {
-          "type": "number"
-        },
-        "brokerFeePct": {
-          "type": "number"
-        },
-        "brokerFeeUsd": {
-          "type": "number"
-        },
-        "netReceivedUsd": {
-          "type": "number"
-        },
-        "note": {
-          "type": "string",
-          "maxLength": 140
-        },
-        "status": {
-          "type": "string",
-          "enum": ["completed"],
-          "maxLength": 24
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "roomId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostUsername": { "type": "string", "maxLength": 24 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "category": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["live", "ended"] },
+        "pinnedMessage": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "transferId",
-        "fromUid",
-        "toUid",
-        "fromWallet",
-        "toWallet",
-        "fromCardId",
-        "fromCardLast4",
-        "toCardId",
-        "toCardNumber",
-        "toCardLast4",
-        "grossUsd",
-        "brokerFeePct",
-        "brokerFeeUsd",
-        "netReceivedUsd",
-        "status",
-        "createdAt"
-      ]
+      "required": ["roomId", "hostUid", "hostUsername", "title", "category", "status", "createdAt", "updatedAt"]
     },
-    "WithdrawalRecord": {
-      "title": "WithdrawalRecord",
-      "description": "Cloud-synced record of a Broker Coin Vault on-chain withdrawal request and settlement status.",
+    "LiveMessage": {
+      "title": "LiveMessage",
+      "description": "Chat message inside an active live room.",
       "type": "object",
       "properties": {
-        "withdrawalId": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 64,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "ownerUid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "tokenId": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 40
-        },
-        "tokenSymbol": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 16
-        },
-        "coinAmount": {
-          "type": "number"
-        },
-        "destinationAddress": {
-          "type": "string",
-          "minLength": 42,
-          "maxLength": 64,
-          "pattern": "^0x[a-fA-F0-9]{40}$"
-        },
-        "chainId": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 24
-        },
-        "feePct": {
-          "type": "number"
-        },
-        "feeUsd": {
-          "type": "number"
-        },
-        "status": {
-          "type": "string",
-          "enum": ["queued_for_treasury", "broadcast_onchain", "completed"],
-          "maxLength": 32
-        },
-        "txHash": {
-          "type": "string",
-          "maxLength": 80
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "senderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderUsername": { "type": "string", "maxLength": 24 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "withdrawalId",
-        "ownerUid",
-        "tokenId",
-        "tokenSymbol",
-        "coinAmount",
-        "destinationAddress",
-        "chainId",
-        "feePct",
-        "feeUsd",
-        "status",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["senderUid", "senderUsername", "text", "createdAt"]
     },
-    "PartnerApplication": {
-      "title": "PartnerApplication",
-      "description": "Worldwide external platform/website onboarding application and approved merchant credentials metadata (never stores raw API keys).",
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable platform security and moderation event.",
       "type": "object",
       "properties": {
-        "partnerId": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 64,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "ownerUid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "businessName": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 80
-        },
-        "legalEntity": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 100
-        },
-        "countryCode": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 4,
-          "pattern": "^[A-Z]{2,3}$"
-        },
-        "category": {
-          "type": "string",
-          "enum": ["ecommerce", "gaming", "saas", "fintech", "marketplace", "services"],
-          "maxLength": 24
-        },
-        "websiteUrl": {
-          "type": "string",
-          "minLength": 10,
-          "maxLength": 200,
-          "pattern": "^https://[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}(/.*)?$"
-        },
-        "webhookUrl": {
-          "type": "string",
-          "maxLength": 200
-        },
-        "contactEmail": {
-          "type": "string",
-          "minLength": 5,
-          "maxLength": 120
-        },
-        "treasuryWallet": {
-          "type": "string",
-          "minLength": 42,
-          "maxLength": 64,
-          "pattern": "^0x[a-fA-F0-9]{40}$"
-        },
-        "treasuryCardId": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 64,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "treasuryCardNumber": {
-          "type": "string",
-          "minLength": 16,
-          "maxLength": 16,
-          "pattern": "^SW88[0-9]{12}$"
-        },
-        "status": {
-          "type": "string",
-          "enum": ["pending_review", "approved", "rejected", "suspended"],
-          "maxLength": 24
-        },
-        "antiScamChecklistAccepted": {
-          "type": "boolean"
-        },
-        "apiKeyPrefix": {
-          "type": "string",
-          "maxLength": 32
-        },
-        "dailyVolumeLimitUsd": {
-          "type": "number"
-        },
-        "maxSingleTxUsd": {
-          "type": "number"
-        },
-        "allowPlatformBalanceWithdrawals": {
-          "type": "boolean"
-        },
-        "settlementSource": {
-          "type": "string",
-          "enum": ["auto", "treasury_card", "platform_balance"],
-          "maxLength": 24
-        },
-        "adminReviewNote": {
-          "type": "string",
-          "maxLength": 240
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "actorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "partnerId",
-        "ownerUid",
-        "businessName",
-        "legalEntity",
-        "countryCode",
-        "category",
-        "websiteUrl",
-        "contactEmail",
-        "treasuryWallet",
-        "treasuryCardId",
-        "treasuryCardNumber",
-        "status",
-        "antiScamChecklistAccepted",
-        "dailyVolumeLimitUsd",
-        "maxSingleTxUsd",
-        "createdAt",
-        "updatedAt"
-      ]
-    },
-    "MerchantTransactionRecord": {
-      "title": "MerchantTransactionRecord",
-      "description": "Immutable audit receipt for a live SafeWallet partner merchant charge or payout.",
-      "type": "object",
-      "properties": {
-        "txId": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 64,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "partnerId": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 64,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "partnerOwnerUid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "businessName": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 80
-        },
-        "type": {
-          "type": "string",
-          "enum": ["merchant_charge", "merchant_payout"],
-          "maxLength": 24
-        },
-        "customerCardLast4": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 8
-        },
-        "treasuryCardLast4": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 8
-        },
-        "grossUsd": {
-          "type": "number"
-        },
-        "feeUsd": {
-          "type": "number"
-        },
-        "netUsd": {
-          "type": "number"
-        },
-        "reference": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 96
-        },
-        "status": {
-          "type": "string",
-          "enum": ["completed", "blocked_fraud"],
-          "maxLength": 24
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": [
-        "txId",
-        "partnerId",
-        "partnerOwnerUid",
-        "businessName",
-        "type",
-        "customerCardLast4",
-        "treasuryCardLast4",
-        "grossUsd",
-        "feeUsd",
-        "netUsd",
-        "reference",
-        "status",
-        "createdAt"
-      ]
-    },
-    "AdminUserDoc": {
-      "title": "AdminUserDoc",
-      "description": "Explicit RBAC admin membership document managed strictly by founder admin.",
-      "type": "object",
-      "properties": {
-        "uid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "email": {
-          "type": "string",
-          "maxLength": 120
-        },
-        "role": {
-          "type": "string",
-          "enum": ["admin"],
-          "maxLength": 16
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": ["uid", "email", "role", "createdAt"]
-    },
-    "EncryptedUserVault": {
-      "title": "EncryptedUserVault",
-      "description": "Strictly owner-only AES-256-GCM client-encrypted permanent wallet vault so a user's first wallet, private key, and recovery phrase never change across rebuilds or devices unless explicitly deleted by the user.",
-      "type": "object",
-      "properties": {
-        "uid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "primaryWalletAddress": {
-          "type": "string",
-          "minLength": 42,
-          "maxLength": 42,
-          "pattern": "^0x[a-fA-F0-9]{40}$"
-        },
-        "cipherVersion": {
-          "type": "string",
-          "enum": ["aes-256-gcm-v1"],
-          "maxLength": 24
-        },
-        "saltHex": {
-          "type": "string",
-          "minLength": 32,
-          "maxLength": 64,
-          "pattern": "^[a-fA-F0-9]{32,64}$"
-        },
-        "ivHex": {
-          "type": "string",
-          "minLength": 24,
-          "maxLength": 32,
-          "pattern": "^[a-fA-F0-9]{24,32}$"
-        },
-        "encryptedPayload": {
-          "type": "string",
-          "minLength": 24,
-          "maxLength": 131072
-        },
-        "walletCount": {
-          "type": "number"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": [
-        "uid",
-        "primaryWalletAddress",
-        "cipherVersion",
-        "saltHex",
-        "ivHex",
-        "encryptedPayload",
-        "walletCount",
-        "createdAt",
-        "updatedAt"
-      ]
-    },
-    "LiveSystemUiConfig": {
-      "title": "LiveSystemUiConfig",
-      "description": "Founder-admin & 7-AI Executive Council managed live UI, theme, branding, feature flags, SEO metadata, and announcement configuration synchronized across all deployments.",
-      "type": "object",
-      "properties": {
-        "configId": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 32,
-          "pattern": "^live_ui_config$"
-        },
-        "version": {
-          "type": "number"
-        },
-        "brandName": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 48
-        },
-        "tagline": {
-          "type": "string",
-          "maxLength": 140
-        },
-        "heroTitle": {
-          "type": "string",
-          "maxLength": 120
-        },
-        "heroSubtitle": {
-          "type": "string",
-          "maxLength": 240
-        },
-        "accentColorHex": {
-          "type": "string",
-          "minLength": 7,
-          "maxLength": 7,
-          "pattern": "^#[0-9a-fA-F]{6}$"
-        },
-        "secondaryColorHex": {
-          "type": "string",
-          "minLength": 7,
-          "maxLength": 7,
-          "pattern": "^#[0-9a-fA-F]{6}$"
-        },
-        "backgroundHex": {
-          "type": "string",
-          "minLength": 7,
-          "maxLength": 7,
-          "pattern": "^#[0-9a-fA-F]{6}$"
-        },
-        "defaultTheme": {
-          "type": "string",
-          "enum": ["dark", "light"],
-          "maxLength": 12
-        },
-        "announcementEnabled": {
-          "type": "boolean"
-        },
-        "announcementText": {
-          "type": "string",
-          "maxLength": 240
-        },
-        "announcementTone": {
-          "type": "string",
-          "enum": ["gold", "info", "warning", "emerald"],
-          "maxLength": 16
-        },
-        "maintenanceMode": {
-          "type": "boolean"
-        },
-        "maintenanceMessage": {
-          "type": "string",
-          "maxLength": 240
-        },
-        "seoTitle": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 100
-        },
-        "seoDescription": {
-          "type": "string",
-          "minLength": 10,
-          "maxLength": 240
-        },
-        "seoKeywords": {
-          "type": "string",
-          "maxLength": 320
-        },
-        "hiddenTabs": {
-          "type": "array"
-        },
-        "cardsEnabled": {
-          "type": "boolean"
-        },
-        "swapEnabled": {
-          "type": "boolean"
-        },
-        "earnEnabled": {
-          "type": "boolean"
-        },
-        "discoverEnabled": {
-          "type": "boolean"
-        },
-        "partnerPortalEnabled": {
-          "type": "boolean"
-        },
-        "depositsEnabled": {
-          "type": "boolean"
-        },
-        "withdrawalsEnabled": {
-          "type": "boolean"
-        },
-        "customCssOverrides": {
-          "type": "string",
-          "maxLength": 8192
-        },
-        "customPages": {
-          "type": "array",
-          "description": "Up to 8 AI-managed dynamic live pages rendered worldwide in navigation."
-        },
-        "customButtons": {
-          "type": "array",
-          "description": "Up to 12 AI-managed live interactive action buttons."
-        },
-        "visualEffects": {
-          "type": "object",
-          "description": "AI-controlled live ambient animations, shimmer, and celebration burst settings."
-        },
-        "updatedBy": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 80
-        },
-        "changeSummary": {
-          "type": "string",
-          "maxLength": 280
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": [
-        "configId",
-        "version",
-        "brandName",
-        "tagline",
-        "heroTitle",
-        "heroSubtitle",
-        "accentColorHex",
-        "secondaryColorHex",
-        "backgroundHex",
-        "defaultTheme",
-        "announcementEnabled",
-        "announcementText",
-        "announcementTone",
-        "maintenanceMode",
-        "maintenanceMessage",
-        "seoTitle",
-        "seoDescription",
-        "seoKeywords",
-        "hiddenTabs",
-        "cardsEnabled",
-        "swapEnabled",
-        "earnEnabled",
-        "discoverEnabled",
-        "partnerPortalEnabled",
-        "depositsEnabled",
-        "withdrawalsEnabled",
-        "customCssOverrides",
-        "updatedBy",
-        "changeSummary",
-        "createdAt",
-        "updatedAt"
-      ]
-    },
-    "AdminControlState": {
-      "title": "AdminControlState",
-      "description": "Founder-admin & AI Council cloud-persisted permanent tombstones (purged trash, deleted cards/partners, unblocked wallets) so purged records never resurrect across containers or mirrors.",
-      "type": "object",
-      "properties": {
-        "stateId": {
-          "type": "string",
-          "minLength": 4,
-          "maxLength": 32,
-          "pattern": "^master_control$"
-        },
-        "trashClearedBeforeMs": {
-          "type": "number"
-        },
-        "purgedTrashIds": {
-          "type": "object"
-        },
-        "permanentlyDeletedCardIds": {
-          "type": "object"
-        },
-        "permanentlyDeletedPartnerIds": {
-          "type": "object"
-        },
-        "unblockedWalletTimestamps": {
-          "type": "object"
-        },
-        "updatedBy": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 80
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": [
-        "stateId",
-        "trashClearedBeforeMs",
-        "purgedTrashIds",
-        "permanentlyDeletedCardIds",
-        "permanentlyDeletedPartnerIds",
-        "unblockedWalletTimestamps",
-        "updatedBy",
-        "createdAt",
-        "updatedAt"
-      ]
-    },
-    "UserBotCloudState": {
-      "title": "UserBotCloudState",
-      "description": "Owner-only cross-device cloud backup of Ahraxhy Bot trading state (paper equity, open paper positions, active custom strategy, live Grid/DCA state, Prop-Firm guard config, Auto-Sniper config, and compact journal history; never stores raw API secrets).",
-      "type": "object",
-      "properties": {
-        "uid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "schemaVersion": {
-          "type": "number"
-        },
-        "paperBalanceUsd": {
-          "type": "number"
-        },
-        "stateJson": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 65536
-        },
-        "updatedAtMs": {
-          "type": "number"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": [
-        "uid",
-        "schemaVersion",
-        "paperBalanceUsd",
-        "stateJson",
-        "updatedAtMs",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["actorUid", "action", "targetId", "details", "createdAt"]
     }
   },
   "firestore": {
-    "/cardProfiles/{userId}": {
-      "schema": { "$ref": "#/entities/UserCardProfile" },
-      "description": "Authenticated user's SafeWallet card tier, billing status, and summary snapshot."
+    "/userProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Public creator profiles without PII."
     },
-    "/cardProfiles/{userId}/cards/{cardId}": {
-      "schema": { "$ref": "#/entities/SafeWalletCardSnapshot" },
-      "description": "Cloud backup of each SafeWallet USD Card belonging to the authenticated user."
+    "/userPrivate/{userId}": {
+      "schema": { "$ref": "#/entities/UserPrivate" },
+      "description": "Owner-isolated PII and security preferences."
     },
-    "/cardProfiles/{userId}/withdrawals/{withdrawalId}": {
-      "schema": { "$ref": "#/entities/WithdrawalRecord" },
-      "description": "Cloud backup of Broker Vault on-chain withdrawal requests for the authenticated user."
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Trusted RBAC registry for admin and moderator roles."
     },
-    "/cardDirectory/{cardNumberId}": {
-      "schema": { "$ref": "#/entities/CardDirectoryEntry" },
-      "description": "Global non-PII SafeWallet card number routing directory for cross-version card transfers."
+    "/liveRooms/{roomId}": {
+      "schema": { "$ref": "#/entities/LiveRoom" },
+      "description": "Real-time live rooms synced across viewers."
     },
-    "/cardTransfers/{transferId}": {
-      "schema": { "$ref": "#/entities/CardTransferRecord" },
-      "description": "Immutable cross-version card-to-card transfer ledger for cloud balance delivery."
+    "/liveRooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/LiveMessage" },
+      "description": "Live chat messages gated by active parent live room."
     },
-    "/partnerApplications/{partnerId}": {
-      "schema": { "$ref": "#/entities/PartnerApplication" },
-      "description": "External partner/merchant onboarding applications, KYB verification status, and treasury routing metadata."
-    },
-    "/merchantTransactions/{txId}": {
-      "schema": { "$ref": "#/entities/MerchantTransactionRecord" },
-      "description": "Immutable audit receipts for verified partner merchant charges and payouts."
-    },
-    "/admins/{adminUid}": {
-      "schema": { "$ref": "#/entities/AdminUserDoc" },
-      "description": "Trusted RBAC admin directory."
-    },
-    "/userVaults/{userId}": {
-      "schema": { "$ref": "#/entities/EncryptedUserVault" },
-      "description": "Owner-only AES-256-GCM encrypted permanent wallet vault preserving each user's first wallet identity across rebuilds and devices."
-    },
-    "/systemConfig/{configId}": {
-      "schema": { "$ref": "#/entities/LiveSystemUiConfig" },
-      "description": "Global non-PII live UI, theme, feature flags, announcements, and SEO config managed exclusively by verified Founder Admin and the 7-AI Executive Council."
-    },
-    "/adminControlState/{stateId}": {
-      "schema": { "$ref": "#/entities/AdminControlState" },
-      "description": "Admin-only permanent tombstone state preventing purged trash, deleted cards/partners, or unblocked wallets from reappearing across containers or published mirrors."
-    },
-    "/botStates/{userId}": {
-      "schema": { "$ref": "#/entities/UserBotCloudState" },
-      "description": "Strictly owner-only persistent cross-device cloud sync for Ahraxhy Bot paper positions, live Grid/DCA sessions, Prop-Firm guard, strategies, and journal."
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable admin and security audit log."
     }
   }
 }

@@ -1,0 +1,662 @@
+import type {
+  CoinPack,
+  CommentItem,
+  ConversationItem,
+  DirectMessageItem,
+  GiftItem,
+  HashtagStat,
+  LiveMessageItem,
+  LiveRoomItem,
+  NotificationItem,
+  PayoutRequestItem,
+  PublicUser,
+  SessionInfo,
+  SocialLinks,
+  StoryItem,
+  UserRole,
+  VideoItem,
+  WalletTransaction,
+} from '../types';
+
+let memoryBearerToken: string | null = null;
+
+export function setInMemoryAuthToken(token: string | null): void {
+  memoryBearerToken = token;
+}
+
+export function getInMemoryAuthToken(): string | null {
+  return memoryBearerToken;
+}
+
+async function apiRequest<T>(
+  path: string,
+  options: {
+    method?: string;
+    body?: unknown;
+    isFormData?: boolean;
+  } = {}
+): Promise<T> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
+  };
+  if (memoryBearerToken) {
+    headers.Authorization = `Bearer ${memoryBearerToken}`;
+  }
+  let body: BodyInit | undefined;
+  if (options.isFormData && options.body instanceof FormData) {
+    body = options.body;
+  } else if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(options.body);
+  }
+
+  const res = await fetch(path, {
+    method: options.method || 'GET',
+    headers,
+    body,
+    credentials: 'include',
+  });
+
+  const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string } & T;
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+export function formatCompactCount(num: number): string {
+  const n = Math.max(0, Math.floor(Number(num) || 0));
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}K`;
+  return String(n);
+}
+
+export function formatRelativeTime(timestamp: number): string {
+  const diffSec = Math.max(1, Math.floor((Date.now() - timestamp) / 1000));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}d ago`;
+  return new Date(timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+export const api = {
+  getHealth: () =>
+    apiRequest<{
+      ok: true;
+      usersCount: number;
+      videosCount: number;
+      liveRoomsCount: number;
+      maxVideoMb: number;
+      categories: string[];
+      announcements: Array<{ id: string; title: string; body: string; createdAt: number }>;
+    }>('/api/health'),
+
+  // ── Auth & Security ────────────────────────────────────────────────────────
+  getMe: () =>
+    apiRequest<{
+      ok: true;
+      user: PublicUser | null;
+      unreadNotifications: number;
+      unreadMessages: number;
+    }>('/api/auth/me'),
+
+  register: async (payload: {
+    displayName: string;
+    username: string;
+    email?: string;
+    phone?: string;
+    password: string;
+  }) => {
+    const res = await apiRequest<{ ok: true; token: string; user: PublicUser }>('/api/auth/register', {
+      method: 'POST',
+      body: payload,
+    });
+    setInMemoryAuthToken(res.token);
+    return res;
+  },
+
+  loginWithGoogleToken: async (idToken: string) => {
+    const res = await apiRequest<{ ok: true; token: string; user: PublicUser }>('/api/auth/google', {
+      method: 'POST',
+      body: { idToken },
+    });
+    setInMemoryAuthToken(res.token);
+    return res;
+  },
+
+  login: async (payload: { identifier: string; password: string; twoFactorCode?: string }) => {
+    const res = await apiRequest<{
+      ok: true;
+      token?: string;
+      user?: PublicUser;
+      requiresTwoFactor?: boolean;
+      message?: string;
+      deliveryHint?: string;
+    }>('/api/auth/login', {
+      method: 'POST',
+      body: payload,
+    });
+    if (res.token) setInMemoryAuthToken(res.token);
+    return res;
+  },
+
+  logout: async () => {
+    await apiRequest<{ ok: true }>('/api/auth/logout', { method: 'POST' });
+    setInMemoryAuthToken(null);
+  },
+
+  requestPasswordReset: (identifier: string) =>
+    apiRequest<{ ok: true; message: string; deliveryHint?: string }>('/api/auth/password-reset/request', {
+      method: 'POST',
+      body: { identifier },
+    }),
+
+  confirmPasswordReset: (payload: { identifier: string; code: string; newPassword: string }) =>
+    apiRequest<{ ok: true; message: string }>('/api/auth/password-reset/confirm', {
+      method: 'POST',
+      body: payload,
+    }),
+
+  recoverAccount: async (payload: { identifier: string; password: string }) => {
+    const res = await apiRequest<{ ok: true; token: string; user: PublicUser }>('/api/auth/recover', {
+      method: 'POST',
+      body: payload,
+    });
+    setInMemoryAuthToken(res.token);
+    return res;
+  },
+
+  requestVerificationCode: (channel: 'email' | 'phone', phone?: string) =>
+    apiRequest<{ ok: true; message: string; deliveryHint?: string }>('/api/auth/verify/request', {
+      method: 'POST',
+      body: { channel, phone },
+    }),
+
+  confirmVerificationCode: (channel: 'email' | 'phone', code: string) =>
+    apiRequest<{ ok: true; user: PublicUser }>('/api/auth/verify/confirm', {
+      method: 'POST',
+      body: { channel, code },
+    }),
+
+  setTwoFactor: (enabled: boolean) =>
+    apiRequest<{ ok: true; user: PublicUser }>('/api/auth/2fa', {
+      method: 'POST',
+      body: { enabled },
+    }),
+
+  getSessions: () => apiRequest<{ ok: true; sessions: SessionInfo[] }>('/api/auth/sessions'),
+  revokeSession: (id: string) =>
+    apiRequest<{ ok: true }>(`/api/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  revokeOtherSessions: () =>
+    apiRequest<{ ok: true }>('/api/auth/sessions/revoke-others', { method: 'POST' }),
+  deleteMyAccount: (password: string) =>
+    apiRequest<{ ok: true; message: string }>('/api/users/me', { method: 'DELETE', body: { password } }),
+
+  // ── Videos & Social Interactions ──────────────────────────────────────────
+  getVideos: (
+    params: { tab?: 'foryou' | 'following' | 'explore'; tag?: string; category?: string; q?: string } = {}
+  ) => {
+    const sp = new URLSearchParams();
+    if (params.tab) sp.set('tab', params.tab);
+    if (params.tag) sp.set('tag', params.tag);
+    if (params.category) sp.set('category', params.category);
+    if (params.q) sp.set('q', params.q);
+    return apiRequest<{ ok: true; videos: VideoItem[] }>(`/api/videos?${sp.toString()}`);
+  },
+
+  getVideoById: (id: string) =>
+    apiRequest<{ ok: true; video: VideoItem }>(`/api/videos/${encodeURIComponent(id)}`),
+
+  publishDraft: (id: string) =>
+    apiRequest<{ ok: true; video: VideoItem }>(`/api/videos/${encodeURIComponent(id)}/publish`, {
+      method: 'POST',
+    }),
+
+  deleteVideo: (id: string) =>
+    apiRequest<{ ok: true; deletedId: string }>(`/api/videos/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  toggleLike: (id: string) =>
+    apiRequest<{ ok: true; liked: boolean; likesCount: number }>(
+      `/api/videos/${encodeURIComponent(id)}/like`,
+      { method: 'POST' }
+    ),
+
+  toggleBookmark: (id: string) =>
+    apiRequest<{ ok: true; bookmarked: boolean; bookmarksCount: number }>(
+      `/api/videos/${encodeURIComponent(id)}/bookmark`,
+      { method: 'POST' }
+    ),
+
+  toggleRepost: (id: string) =>
+    apiRequest<{ ok: true; reposted: boolean; repostsCount: number }>(
+      `/api/videos/${encodeURIComponent(id)}/repost`,
+      { method: 'POST' }
+    ),
+
+  recordView: (id: string) =>
+    apiRequest<{ ok: true; viewsCount: number }>(`/api/videos/${encodeURIComponent(id)}/view`, {
+      method: 'POST',
+    }),
+
+  recordShare: (id: string) =>
+    apiRequest<{ ok: true; sharesCount: number }>(`/api/videos/${encodeURIComponent(id)}/share`, {
+      method: 'POST',
+    }),
+
+  reportVideo: (id: string, reason: string) =>
+    apiRequest<{ ok: true }>(`/api/videos/${encodeURIComponent(id)}/report`, {
+      method: 'POST',
+      body: { reason },
+    }),
+
+  getComments: (videoId: string) =>
+    apiRequest<{ ok: true; comments: CommentItem[] }>(
+      `/api/videos/${encodeURIComponent(videoId)}/comments`
+    ),
+
+  addComment: (videoId: string, text: string, parentId?: string | null) =>
+    apiRequest<{ ok: true; comment: CommentItem; commentsCount: number }>(
+      `/api/videos/${encodeURIComponent(videoId)}/comments`,
+      { method: 'POST', body: { text, parentId } }
+    ),
+
+  toggleCommentLike: (videoId: string, commentId: string) =>
+    apiRequest<{ ok: true; liked: boolean; likesCount: number }>(
+      `/api/videos/${encodeURIComponent(videoId)}/comments/${encodeURIComponent(commentId)}/like`,
+      { method: 'POST' }
+    ),
+
+  deleteComment: (videoId: string, commentId: string) =>
+    apiRequest<{ ok: true; commentsCount: number }>(
+      `/api/videos/${encodeURIComponent(videoId)}/comments/${encodeURIComponent(commentId)}`,
+      { method: 'DELETE' }
+    ),
+
+  // ── Profile, Cover, Follow, Block, Mute ───────────────────────────────────
+  getProfile: (username: string) =>
+    apiRequest<{
+      ok: true;
+      profile: PublicUser;
+      videos: VideoItem[];
+      privateVideos: VideoItem[];
+      likedVideos: VideoItem[];
+      bookmarkedVideos: VideoItem[];
+      repostedVideos: VideoItem[];
+    }>(`/api/users/${encodeURIComponent(username)}`),
+
+  updateProfile: (payload: {
+    displayName?: string;
+    bio?: string;
+    socialLinks?: SocialLinks;
+    privateAccount?: boolean;
+    allowMessages?: 'everyone' | 'followers' | 'none';
+  }) =>
+    apiRequest<{ ok: true; user: PublicUser }>('/api/users/me', {
+      method: 'PATCH',
+      body: payload,
+    }),
+
+  uploadAvatar: (file: File) => {
+    const fd = new FormData();
+    fd.append('avatar', file, file.name);
+    return apiRequest<{ ok: true; user: PublicUser }>('/api/users/me/avatar', {
+      method: 'POST',
+      body: fd,
+      isFormData: true,
+    });
+  },
+
+  uploadCover: (file: File) => {
+    const fd = new FormData();
+    fd.append('cover', file, file.name);
+    return apiRequest<{ ok: true; user: PublicUser }>('/api/users/me/cover', {
+      method: 'POST',
+      body: fd,
+      isFormData: true,
+    });
+  },
+
+  getBlockedAndMuted: () =>
+    apiRequest<{ ok: true; blocked: PublicUser[]; muted: PublicUser[] }>('/api/users/me/blocked'),
+  toggleFollow: (userId: string) =>
+    apiRequest<{ ok: true; following: boolean; followersCount: number }>(
+      `/api/users/${encodeURIComponent(userId)}/follow`,
+      { method: 'POST' }
+    ),
+  toggleBlock: (userId: string) =>
+    apiRequest<{ ok: true; blocked: boolean }>(`/api/users/${encodeURIComponent(userId)}/block`, {
+      method: 'POST',
+    }),
+  toggleMute: (userId: string) =>
+    apiRequest<{ ok: true; muted: boolean }>(`/api/users/${encodeURIComponent(userId)}/mute`, {
+      method: 'POST',
+    }),
+
+  // ── Discovery & Search ────────────────────────────────────────────────────
+  getHashtags: () =>
+    apiRequest<{ ok: true; hashtags: HashtagStat[]; categories: string[] }>('/api/hashtags'),
+  getDiscoverOverview: () =>
+    apiRequest<{
+      ok: true;
+      sounds: Array<{ title: string; videosCount: number }>;
+      creators: PublicUser[];
+      categories: string[];
+      searchHistory: string[];
+    }>('/api/discover/overview'),
+  search: (q: string) =>
+    apiRequest<{
+      ok: true;
+      users: PublicUser[];
+      videos: VideoItem[];
+      sounds: Array<{ title: string; videosCount: number }>;
+    }>(`/api/search?q=${encodeURIComponent(q)}`),
+  clearSearchHistory: () => apiRequest<{ ok: true }>('/api/search/history', { method: 'DELETE' }),
+
+  // ── Notifications ─────────────────────────────────────────────────────────
+  getNotifications: () =>
+    apiRequest<{ ok: true; notifications: NotificationItem[] }>('/api/notifications'),
+  markNotificationsRead: () =>
+    apiRequest<{ ok: true }>('/api/notifications/read', { method: 'POST' }),
+
+  // ── 24h Stories ───────────────────────────────────────────────────────────
+  getStories: () => apiRequest<{ ok: true; stories: StoryItem[] }>('/api/stories'),
+  createStory: (fd: FormData) =>
+    apiRequest<{ ok: true; story: StoryItem }>('/api/stories', {
+      method: 'POST',
+      body: fd,
+      isFormData: true,
+    }),
+  viewStory: (id: string) =>
+    apiRequest<{ ok: true; viewsCount: number }>(`/api/stories/${encodeURIComponent(id)}/view`, {
+      method: 'POST',
+    }),
+  reactStory: (id: string, emoji: string) =>
+    apiRequest<{ ok: true; reactions: StoryItem['reactions'] }>(
+      `/api/stories/${encodeURIComponent(id)}/react`,
+      { method: 'POST', body: { emoji } }
+    ),
+  deleteStory: (id: string) =>
+    apiRequest<{ ok: true }>(`/api/stories/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // ── Live Streaming ────────────────────────────────────────────────────────
+  getLiveRooms: (includeEnded = false) =>
+    apiRequest<{ ok: true; rooms: LiveRoomItem[] }>(`/api/live${includeEnded ? '?includeEnded=1' : ''}`),
+  startLiveRoom: (payload: { title: string; category: string }) =>
+    apiRequest<{ ok: true; room: LiveRoomItem }>('/api/live/start', { method: 'POST', body: payload }),
+  getLiveMessages: (roomId: string) =>
+    apiRequest<{ ok: true; messages: LiveMessageItem[] }>(`/api/live/${encodeURIComponent(roomId)}/messages`),
+  sendLiveMessage: (roomId: string, text: string) =>
+    apiRequest<{ ok: true; message: LiveMessageItem }>(`/api/live/${encodeURIComponent(roomId)}/messages`, {
+      method: 'POST',
+      body: { text },
+    }),
+  moderateLiveRoom: (roomId: string, payload: { action: string; targetUserId?: string; text?: string }) =>
+    apiRequest<{ ok: true; room: LiveRoomItem }>(`/api/live/${encodeURIComponent(roomId)}/moderate`, {
+      method: 'POST',
+      body: payload,
+    }),
+  endLiveRoom: (roomId: string, replayVideoId?: string) =>
+    apiRequest<{ ok: true; room: LiveRoomItem }>(`/api/live/${encodeURIComponent(roomId)}/end`, {
+      method: 'POST',
+      body: { replayVideoId },
+    }),
+
+  // ── Direct Messages ───────────────────────────────────────────────────────
+  getConversations: () =>
+    apiRequest<{ ok: true; conversations: ConversationItem[] }>('/api/messages/conversations'),
+  createConversation: (payload: { targetUserId?: string; participantIds?: string[]; isGroup?: boolean; title?: string }) =>
+    apiRequest<{ ok: true; conversation: ConversationItem }>('/api/messages/conversations', {
+      method: 'POST',
+      body: payload,
+    }),
+  acceptConversation: (id: string) =>
+    apiRequest<{ ok: true }>(`/api/messages/conversations/${encodeURIComponent(id)}/accept`, {
+      method: 'POST',
+    }),
+  getDirectMessages: (conversationId: string) =>
+    apiRequest<{ ok: true; messages: DirectMessageItem[] }>(
+      `/api/messages/conversations/${encodeURIComponent(conversationId)}/messages`
+    ),
+  sendDirectMessage: (conversationId: string, fd: FormData) =>
+    apiRequest<{ ok: true; message: DirectMessageItem }>(
+      `/api/messages/conversations/${encodeURIComponent(conversationId)}/messages`,
+      { method: 'POST', body: fd, isFormData: true }
+    ),
+  reactDirectMessage: (messageId: string, emoji: string) =>
+    apiRequest<{ ok: true; reactions: DirectMessageItem['reactions'] }>(
+      `/api/messages/${encodeURIComponent(messageId)}/react`,
+      { method: 'POST', body: { emoji } }
+    ),
+  deleteDirectMessage: (messageId: string) =>
+    apiRequest<{ ok: true }>(`/api/messages/${encodeURIComponent(messageId)}`, { method: 'DELETE' }),
+  reportConversation: (conversationId: string, reason: string) =>
+    apiRequest<{ ok: true }>(`/api/messages/conversations/${encodeURIComponent(conversationId)}/report`, {
+      method: 'POST',
+      body: { reason },
+    }),
+
+  // ── Virtual Economy, Gifts & Creator Dashboard ────────────────────────────
+  getWalletCatalog: () =>
+    apiRequest<{
+      ok: true;
+      gifts: GiftItem[];
+      coinPacks: CoinPack[];
+      creatorSharePercent: number;
+      coinRateUsdCentsPer100: number;
+    }>('/api/wallet/catalog'),
+  getWalletSummary: () =>
+    apiRequest<{
+      ok: true;
+      coinBalance: number;
+      creatorEarningsCoins: number;
+      estimatedEarningsUsdCents: number;
+      transactions: WalletTransaction[];
+      payouts: PayoutRequestItem[];
+    }>('/api/wallet/summary'),
+  createCoinPurchaseOrder: (packId: string, paymentReference: string) =>
+    apiRequest<{ ok: true; transaction: WalletTransaction; message: string }>('/api/wallet/purchase-order', {
+      method: 'POST',
+      body: { packId, paymentReference },
+    }),
+  sendGift: (payload: { giftId: string; recipientId: string; roomId?: string; videoId?: string; quantity?: number }) =>
+    apiRequest<{ ok: true; coinBalance: number }>('/api/gifts/send', { method: 'POST', body: payload }),
+  getGiftRankings: () =>
+    apiRequest<{ ok: true; rankings: Array<{ user: PublicUser; coinsEarned: number }> }>('/api/gifts/rankings'),
+
+  getCreatorDashboard: () =>
+    apiRequest<{
+      ok: true;
+      summary: {
+        totalViews: number;
+        totalFollowers: number;
+        profileVisits: number;
+        totalLikes: number;
+        totalComments: number;
+        totalShares: number;
+        engagementRate: number;
+        coinBalance: number;
+        creatorEarningsCoins: number;
+        estimatedUsdCents: number;
+        monetizationEnabled: boolean;
+        premiumTier: 'free' | 'plus';
+      };
+      videos: VideoItem[];
+      liveStreams: LiveRoomItem[];
+      payouts: PayoutRequestItem[];
+      transactions: WalletTransaction[];
+    }>('/api/creator/dashboard'),
+  setMonetization: (enabled: boolean) =>
+    apiRequest<{ ok: true; user: PublicUser }>('/api/creator/monetization', {
+      method: 'POST',
+      body: { enabled },
+    }),
+  requestPayout: (payload: { coinsAmount: number; method: string; destination: string }) =>
+    apiRequest<{ ok: true; payout: PayoutRequestItem; remainingEarningsCoins: number }>('/api/creator/payouts', {
+      method: 'POST',
+      body: payload,
+    }),
+
+  // ── ARATRADERS Gemini AI ──────────────────────────────────────────────────
+  aiVideoAssist: (payload: {
+    topic: string;
+    existingCaption?: string;
+    posterBase64?: string | null;
+    posterMime?: string | null;
+  }) =>
+    apiRequest<{
+      ok: true;
+      assist: {
+        suggestedCaption: string;
+        hashtags: string[];
+        category: string;
+        autoSubtitles: string;
+      };
+    }>('/api/ai/video-assist', { method: 'POST', body: payload }),
+
+  aiModerate: (text: string, contentType: 'video' | 'comment' | 'message' | 'profile' | 'report') =>
+    apiRequest<{
+      ok: true;
+      moderation: {
+        safe: boolean;
+        riskScore: number;
+        spamDetected: boolean;
+        harmfulDetected: boolean;
+        flags: string[];
+        summary: string;
+      };
+    }>('/api/ai/moderate', { method: 'POST', body: { text, contentType } }),
+
+  aiRecommendFeed: () =>
+    apiRequest<{ ok: true; rankedIds: string[] }>('/api/ai/recommend', { method: 'POST' }),
+
+  // ── Admin Control Panel ───────────────────────────────────────────────────
+  getAdminBootstrapStatus: () =>
+    apiRequest<{ ok: true; hasSuperAdmin: boolean; canClaimBootstrap: boolean; currentRole: UserRole }>(
+      '/api/admin/bootstrap-status'
+    ),
+  claimSuperAdmin: (passcode?: string) =>
+    apiRequest<{ ok: true; user: PublicUser }>('/api/admin/claim', {
+      method: 'POST',
+      body: { passcode },
+    }),
+  getAdminOverview: () =>
+    apiRequest<{
+      ok: true;
+      stats: {
+        totalUsers: number;
+        onlineUsers: number;
+        totalVideos: number;
+        totalViews: number;
+        activeLiveRooms: number;
+        openReports: number;
+        pendingCoinOrders: number;
+        pendingPayouts: number;
+      };
+      users: PublicUser[];
+      reports: Array<{
+        id: string;
+        targetType: string;
+        targetId: string;
+        videoId?: string;
+        reporterUsername: string;
+        videoCaption: string | null;
+        reason: string;
+        status: string;
+        aiModerationSummary?: string;
+        createdAt: number;
+      }>;
+      gifts: GiftItem[];
+      payoutRequests: PayoutRequestItem[];
+      transactions: WalletTransaction[];
+      settings: {
+        categories: string[];
+        featuredHashtags: string[];
+        announcements: Array<{ id: string; title: string; body: string; active: boolean; createdAt: number }>;
+        coinRateUsdCentsPer100: number;
+        creatorSharePercent: number;
+      };
+      auditLogs: Array<{
+        id: string;
+        actorUsername: string;
+        action: string;
+        targetType: string;
+        targetId: string;
+        details: string;
+        ip: string;
+        createdAt: number;
+      }>;
+    }>('/api/admin/overview'),
+  adminUpdateUser: (id: string, payload: { verified?: boolean; status?: string; role?: UserRole }) =>
+    apiRequest<{ ok: true; user: PublicUser }>(`/api/admin/users/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: payload,
+    }),
+  adminResolveReport: (id: string, action: 'remove_video' | 'dismiss' | 'resolve', aiSummary?: string) =>
+    apiRequest<{ ok: true }>(`/api/admin/reports/${encodeURIComponent(id)}/resolve`, {
+      method: 'POST',
+      body: { action, aiSummary },
+    }),
+  adminVerifyCoinOrder: (txId: string, approve: boolean) =>
+    apiRequest<{ ok: true }>(`/api/admin/transactions/${encodeURIComponent(txId)}/verify`, {
+      method: 'POST',
+      body: { approve },
+    }),
+  adminReviewPayout: (payoutId: string, approve: boolean, note?: string) =>
+    apiRequest<{ ok: true }>(`/api/admin/payouts/${encodeURIComponent(payoutId)}/review`, {
+      method: 'POST',
+      body: { approve, note },
+    }),
+  adminCreateGift: (payload: { name: string; icon: string; coinCost: number; animationType: string }) =>
+    apiRequest<{ ok: true; gift: GiftItem }>('/api/admin/gifts', { method: 'POST', body: payload }),
+  adminUpdateSettings: (payload: {
+    categories?: string[];
+    featuredHashtags?: string[];
+    creatorSharePercent?: number;
+    newAnnouncement?: { title: string; body: string };
+  }) => apiRequest<{ ok: true }>('/api/admin/settings', { method: 'PATCH', body: payload }),
+
+  // ── Video Upload with Progress ────────────────────────────────────────────
+  uploadVideoWithProgress: (
+    formData: FormData,
+    onProgress: (pct: number) => void
+  ): Promise<{ ok: true; video: VideoItem }> =>
+    new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/videos/upload', true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+      if (memoryBearerToken) {
+        xhr.setRequestHeader('Authorization', `Bearer ${memoryBearerToken}`);
+      }
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+        }
+      };
+      xhr.onload = () => {
+        try {
+          const parsed = JSON.parse(xhr.responseText || '{}') as {
+            ok?: boolean;
+            error?: string;
+            video?: VideoItem;
+          };
+          if (xhr.status >= 200 && xhr.status < 300 && parsed.ok && parsed.video) {
+            onProgress(100);
+            resolve({ ok: true, video: parsed.video });
+          } else {
+            reject(new Error(parsed.error || `Upload failed (${xhr.status})`));
+          }
+        } catch {
+          reject(new Error('Invalid server response during upload.'));
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error while uploading video.'));
+      xhr.send(formData);
+    }),
+};

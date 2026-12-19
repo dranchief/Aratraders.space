@@ -1,0 +1,280 @@
+export type UserRole = 'user' | 'creator' | 'moderator' | 'admin' | 'super_admin';
+export type AccountStatus = 'active' | 'suspended' | 'banned' | 'deleted';
+
+export interface SocialLinks {
+  website?: string;
+  instagram?: string;
+  youtube?: string;
+  x?: string;
+}
+
+export interface PublicUser {
+  id: string;
+  username: string;
+  displayName: string;
+  bio: string;
+  avatarUrl: string | null;
+  coverUrl?: string | null;
+  socialLinks?: SocialLinks;
+  verified: boolean;
+  role: UserRole;
+  status: AccountStatus;
+  privateAccount?: boolean;
+  allowMessages?: 'everyone' | 'followers' | 'none';
+  premiumTier?: 'free' | 'plus';
+  monetizationEnabled?: boolean;
+  followersCount: number;
+  followingCount: number;
+  totalLikes: number;
+  videosCount: number;
+  profileVisits?: number;
+  isFollowing?: boolean;
+  isBlocked?: boolean;
+  isMuted?: boolean;
+  isOnline?: boolean;
+  createdAt: number;
+  email?: string;
+  phone?: string | null;
+  emailVerified?: boolean;
+  phoneVerified?: boolean;
+  twoFactorEnabled?: boolean;
+  coinBalance?: number;
+  creatorEarningsCoins?: number;
+}
+
+export interface VideoItem {
+  id: string;
+  caption: string;
+  soundTitle: string;
+  hashtags: string[];
+  category: string;
+  videoUrl: string;
+  posterUrl: string | null;
+  mimeType: string;
+  sizeBytes: number;
+  durationSec: number;
+  visibility: 'public' | 'followers' | 'private';
+  status: 'published' | 'draft' | 'scheduled' | 'removed';
+  scheduledAt?: number | null;
+  allowDownload: boolean;
+  allowDuet: boolean;
+  allowStitch: boolean;
+  allowComments: boolean;
+  duetOfVideoId?: string | null;
+  stitchOfVideoId?: string | null;
+  filterPreset?: string;
+  speedRate?: number;
+  overlayText?: string;
+  subtitles?: string;
+  trimStartSec?: number;
+  trimEndSec?: number;
+  isSponsored?: boolean;
+  viewsCount: number;
+  likesCount: number;
+  commentsCount: number;
+  bookmarksCount: number;
+  repostsCount: number;
+  sharesCount: number;
+  isLiked: boolean;
+  isBookmarked: boolean;
+  isReposted: boolean;
+  isOwner: boolean;
+  createdAt: number;
+  author: PublicUser;
+}
+
+export interface CommentItem {
+  id: string;
+  videoId: string;
+  parentId?: string | null;
+  text: string;
+  likesCount: number;
+  isLiked: boolean;
+  createdAt: number;
+  canDelete: boolean;
+  author: PublicUser;
+}
+
+export interface StoryItem {
+  id: string;
+  type: 'photo' | 'video' | 'text';
+  mediaUrl: string | null;
+  mimeType: string | null;
+  textContent: string;
+  bgGradient: string;
+  soundTitle: string;
+  visibility: 'public' | 'followers';
+  viewsCount: number;
+  hasViewed: boolean;
+  viewers: PublicUser[];
+  reactions: Array<{ userId: string; emoji: string; createdAt: number }>;
+  createdAt: number;
+  expiresAt: number;
+  isOwner: boolean;
+  author: PublicUser;
+}
+
+export interface LiveRoomItem {
+  id: string;
+  hostId: string;
+  title: string;
+  category: string;
+  status: 'live' | 'ended';
+  pinnedMessage: string;
+  pkOpponentId: string | null;
+  pkHostScore: number;
+  pkOpponentScore: number;
+  moderatorIds: string[];
+  mutedUserIds: string[];
+  blockedUserIds: string[];
+  guestIds: string[];
+  peakViewers: number;
+  viewerCount: number;
+  totalGiftsCoins: number;
+  replayVideoId: string | null;
+  createdAt: number;
+  endedAt: number | null;
+  host: PublicUser;
+  pkOpponent: PublicUser | null;
+  isHost: boolean;
+  isModerator: boolean;
+}
+
+export interface LiveMessageItem {
+  id: string;
+  roomId: string;
+  senderId: string;
+  text: string;
+  type: 'chat' | 'gift' | 'system';
+  giftName?: string;
+  giftCoins?: number;
+  createdAt: number;
+  sender: PublicUser | null;
+}
+
+export interface ConversationItem {
+  id: string;
+  isGroup: boolean;
+  title: string;
+  participantIds: string[];
+  acceptedByIds: string[];
+  isRequest: boolean;
+  unreadCount: number;
+  participants: PublicUser[];
+  lastMessage: {
+    id: string;
+    senderId: string;
+    text: string;
+    mediaType: 'image' | 'video' | 'voice' | null;
+    createdAt: number;
+  } | null;
+  updatedAt: number;
+}
+
+export interface DirectMessageItem {
+  id: string;
+  conversationId: string;
+  senderId: string;
+  text: string;
+  mediaType?: 'image' | 'video' | 'voice' | null;
+  mediaUrl?: string | null;
+  reactions: Array<{ userId: string; emoji: string }>;
+  readByIds: string[];
+  deleted: boolean;
+  createdAt: number;
+  sender: PublicUser | null;
+}
+
+export interface GiftItem {
+  id: string;
+  name: string;
+  icon: string;
+  coinCost: number;
+  animationType: 'sparkle' | 'burst' | 'crown' | 'rocket';
+  enabled: boolean;
+}
+
+export interface CoinPack {
+  id: string;
+  coins: number;
+  priceUsdCents: number;
+  label: string;
+}
+
+export interface WalletTransaction {
+  id: string;
+  userId: string;
+  username?: string;
+  type: string;
+  coinsDelta: number;
+  amountUsdCents?: number;
+  status: 'completed' | 'pending' | 'rejected';
+  note: string;
+  createdAt: number;
+}
+
+export interface PayoutRequestItem {
+  id: string;
+  creatorId: string;
+  creatorUsername?: string;
+  coinsAmount: number;
+  usdCents: number;
+  method: string;
+  destination: string;
+  status: 'pending' | 'approved' | 'rejected';
+  note?: string;
+  createdAt: number;
+}
+
+export interface NotificationItem {
+  id: string;
+  type:
+    | 'like'
+    | 'comment'
+    | 'reply'
+    | 'mention'
+    | 'follow'
+    | 'share'
+    | 'repost'
+    | 'message'
+    | 'live_invite'
+    | 'gift'
+    | 'earnings'
+    | 'verification'
+    | 'security';
+  read: boolean;
+  createdAt: number;
+  text?: string;
+  commentText?: string;
+  videoId?: string;
+  roomId?: string;
+  conversationId?: string;
+  videoPosterUrl?: string | null;
+  actor: PublicUser;
+}
+
+export interface SessionInfo {
+  id: string;
+  deviceLabel: string;
+  ip: string;
+  createdAt: number;
+  lastActiveAt: number;
+  current: boolean;
+}
+
+export interface HashtagStat {
+  tag: string;
+  count: number;
+}
+
+export type AppView =
+  | 'foryou'
+  | 'following'
+  | 'live'
+  | 'explore'
+  | 'upload'
+  | 'messages'
+  | 'inbox'
+  | 'creator'
+  | 'admin'
+  | 'profile';

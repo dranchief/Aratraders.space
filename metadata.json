@@ -1,7 +1,7 @@
 {
   "name": "Trust Wallet",
   "description": "Self-custody multi-chain crypto wallet with portfolio tracking, DEX swap, staking, NFT collectibles, and Web3 DApp browser.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["camera", "microphone"],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]
