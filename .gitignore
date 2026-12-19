@@ -6,14 +6,4 @@ coverage/
 *.log
 .env*
 !.env.example
-server/.data/
-safewallet-*.json
-ai-council-*.json
-ahraxhy*.json
-live-system-ui-config.json
-*.jsonl
-*.bak
-backups/
-council-screenshots/
-tmp-council-uploads/
 tmp/

@@ -1,0 +1,27 @@
+[
+  {
+    "id": "apr_1797624575891_78fdda",
+    "actionType": "update_platform_fees",
+    "initiatedBy": "cfo_accountant",
+    "reason": "Test pending fee adjustment",
+    "params": {
+      "cardTransferFeePct": 1.5
+    },
+    "status": "pending",
+    "createdAt": 1797624575891
+  },
+  {
+    "id": "apr_1797624485587_29c8fc",
+    "actionType": "update_platform_fees",
+    "initiatedBy": "cfo_accountant",
+    "reason": "Test pending fee adjustment",
+    "params": {
+      "cardTransferFeePct": 1.5
+    },
+    "status": "rejected",
+    "createdAt": 1797624485587,
+    "resolvedAt": 1797624485587,
+    "resolvedBy": "ceo@test.local",
+    "executionSummary": "Unit test rejection"
+  }
+]
