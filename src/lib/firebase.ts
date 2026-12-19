@@ -30,7 +30,7 @@ import type {
   CardPlanTierId,
   CardThemeId,
   VirtualCardRecord,
-} from '../data/virtualCards';
+} from '../catalog/virtualCards';
 
 const app = initializeApp(firebaseConfig);
 export const db = initializeFirestore(

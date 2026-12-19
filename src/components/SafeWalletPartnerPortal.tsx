@@ -31,7 +31,7 @@ import {
   signInWithGoogleCloud,
   syncPartnerApplicationToFirestore,
 } from '../lib/firebase';
-import type { CardPlanSubscription, VirtualCardRecord } from '../data/virtualCards';
+import type { CardPlanSubscription, VirtualCardRecord } from '../catalog/virtualCards';
 
 type PartnerSubTab = 'guidelines' | 'apply' | 'credentials' | 'admin';
 

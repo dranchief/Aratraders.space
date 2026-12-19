@@ -26,7 +26,7 @@ import {
 } from 'lucide-react';
 import { ethers } from 'ethers';
 import { useWallet } from '../context/WalletContext';
-import { NETWORKS } from '../data/seedWallet';
+import { NETWORKS } from '../catalog/seedWallet';
 import { ChainId, FiatCurrency, TokenAsset } from '../types/wallet';
 import {
   FIAT_META,

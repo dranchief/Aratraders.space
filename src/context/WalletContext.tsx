@@ -4,7 +4,7 @@ import {
   INITIAL_CONTACTS,
   INITIAL_TOKENS,
   NETWORKS,
-} from '../data/seedWallet';
+} from '../catalog/seedWallet';
 import {
   AppLanguage,
   AppTheme,

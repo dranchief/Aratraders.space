@@ -35,7 +35,7 @@ import {
   writeDcaSchedules,
   writeInvestPositions,
 } from '../utils/autoSwapRunner';
-import { BROKER_BUYABLE_COINS } from '../data/virtualCards';
+import { BROKER_BUYABLE_COINS } from '../catalog/virtualCards';
 import { TokenLogo } from './TokenLogo';
 
 const NATIVE_SENTINEL = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE';

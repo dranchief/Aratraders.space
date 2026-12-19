@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { useWallet } from '../context/WalletContext';
-import { NETWORKS } from '../data/seedWallet';
+import { NETWORKS } from '../catalog/seedWallet';
 import { copyTextSafe, shortenAddress } from '../utils/cryptoEngine';
 import {
   buildWcRequestPreview,

@@ -34,7 +34,7 @@ import {
   VirtualCardRecord,
   VirtualCardsConfigResponse,
   formatCardNumber,
-} from '../data/virtualCards';
+} from '../catalog/virtualCards';
 
 type CardWorkspaceTab = 'safewallet' | 'partners' | 'reloadable' | 'bridges';
 

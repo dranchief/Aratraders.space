@@ -6,7 +6,7 @@ import {
   BrokerCoinHolding,
   BrokerCoinTradeRecord,
   VirtualCardRecord,
-} from '../data/virtualCards';
+} from '../catalog/virtualCards';
 import { getFirebaseAuthHeaders } from '../lib/firebase';
 
 const NATIVE_SENTINEL = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE';

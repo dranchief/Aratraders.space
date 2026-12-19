@@ -53,8 +53,8 @@ import {
 } from 'lucide-react';
 import { ethers } from 'ethers';
 import { useWallet } from '../context/WalletContext';
-import { NETWORKS } from '../data/seedWallet';
-import { BROKER_BUYABLE_COINS, VirtualCardRecord } from '../data/virtualCards';
+import { NETWORKS } from '../catalog/seedWallet';
+import { BROKER_BUYABLE_COINS, VirtualCardRecord } from '../catalog/virtualCards';
 import { ChainId, TokenAsset } from '../types/wallet';
 import {
   copyTextSafe,
@@ -66,7 +66,7 @@ import {
   shortenAddress,
 } from '../utils/cryptoEngine';
 import { OhlcvCandle } from './TradingChart';
-import { ForexPairSpec, ForexTradingStyleId, formatForexRate } from '../data/forexCatalog';
+import { ForexPairSpec, ForexTradingStyleId, formatForexRate } from '../catalog/forexCatalog';
 import {
   ActiveChartTradeLine,
   analyzeSmartMoneyConcepts,

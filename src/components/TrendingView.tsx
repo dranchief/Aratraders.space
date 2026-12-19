@@ -12,7 +12,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { useWallet } from '../context/WalletContext';
-import { NETWORKS } from '../data/seedWallet';
+import { NETWORKS } from '../catalog/seedWallet';
 import { formatTokenPrice } from '../utils/cryptoEngine';
 import { MiniSparkline } from './SparklineChart';
 import { TokenLogo } from './TokenLogo';

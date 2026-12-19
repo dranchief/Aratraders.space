@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ChainId } from '../types/wallet';
-import { NETWORKS } from '../data/seedWallet';
+import { NETWORKS } from '../catalog/seedWallet';
 
 export function TrustShieldLogo({ className = 'w-7 h-7' }: { className?: string }) {
   return (

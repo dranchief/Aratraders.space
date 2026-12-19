@@ -23,7 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { useWallet } from '../context/WalletContext';
-import { NETWORKS } from '../data/seedWallet';
+import { NETWORKS } from '../catalog/seedWallet';
 import { auth, onAuthStateChanged } from '../lib/firebase';
 import { ChainId, FiatCurrency } from '../types/wallet';
 import { FIAT_META, shortenAddress } from '../utils/cryptoEngine';

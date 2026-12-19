@@ -35,7 +35,7 @@ import {
   GtradeChainId,
   OnChainForexPosition,
   formatForexRate,
-} from '../data/forexCatalog';
+} from '../catalog/forexCatalog';
 import { FiatCurrency, TokenAsset } from '../types/wallet';
 import { formatFiat, shortenAddress } from '../utils/cryptoEngine';
 import { AhraxhyBotPanel, AhraxhyForexContext, AhraxhySignal } from './AhraxhyBotPanel';

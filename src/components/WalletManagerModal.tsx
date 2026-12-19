@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { useWallet } from '../context/WalletContext';
-import { PUBLIC_WATCH_PRESETS } from '../data/seedWallet';
+import { PUBLIC_WATCH_PRESETS } from '../catalog/seedWallet';
 import {
   copyTextSafe,
   deriveWatchOnlyAddresses,

@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { useWallet } from '../context/WalletContext';
 import { getFirebaseAuthHeaders } from '../lib/firebase';
-import { NETWORKS } from '../data/seedWallet';
+import { NETWORKS } from '../catalog/seedWallet';
 import {
   BROKER_BUYABLE_COINS,
   BrokerCoinHolding,
@@ -26,7 +26,7 @@ import {
   VirtualCardRecord,
   computeTieredBrokerFeePct,
   getCardPlanSpec,
-} from '../data/virtualCards';
+} from '../catalog/virtualCards';
 import { NftCollectible, WalletTransaction } from '../types/wallet';
 import {
   copyTextSafe,

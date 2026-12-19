@@ -8,7 +8,7 @@ import {
 } from '@walletconnect/utils';
 import { ethers } from 'ethers';
 import { ChainId } from '../types/wallet';
-import { NETWORKS } from '../data/seedWallet';
+import { NETWORKS } from '../catalog/seedWallet';
 import { getSignerWallet } from './cryptoEngine';
 
 export const CAIP2_TO_CHAIN: Record<string, ChainId> = {

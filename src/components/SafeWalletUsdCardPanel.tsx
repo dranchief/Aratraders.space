@@ -71,7 +71,7 @@ import {
   computeTieredBrokerFeePct,
   formatCardNumber,
   getCardPlanSpec,
-} from '../data/virtualCards';
+} from '../catalog/virtualCards';
 
 type BrokerActionMode = 'deposit' | 'trade' | 'transfer' | 'withdraw';
 

@@ -1,6 +1,6 @@
 import React from 'react';
 import { Check, Copy, Snowflake } from 'lucide-react';
-import type { CardNetwork } from '../data/virtualCards';
+import type { CardNetwork } from '../catalog/virtualCards';
 
 export type SupportedCryptoAssetId = 'BTC' | 'ETH' | 'BNB' | 'SOL' | 'TRX' | 'USDT';
 
