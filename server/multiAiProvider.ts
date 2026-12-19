@@ -275,6 +275,8 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
   systemInstruction: string;
   userPrompt: string;
   images?: ExternalVisionImage[];
+  maxTokens?: number;
+  maxPromptChars?: number;
 }): Promise<{ text: string; provider: ExternalAiProviderId; modelUsed: string }> {
   const hasImages = Array.isArray(params.images) && params.images.length > 0;
   let providers = getOrderedExternalProviders(hasImages);
@@ -290,7 +292,9 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
 
   let lastError: unknown = new Error('All fallback AI providers failed.');
   const fullSystem = `${params.systemInstruction}\n${JSON_CONTRACT_REMINDER}`;
-  const boundedPrompt = compactPromptForExternalProvider(params.userPrompt, 24_000);
+  const promptBudget = Math.max(4_000, Math.min(24_000, params.maxPromptChars ?? 16_000));
+  const maxOutTokens = Math.max(400, Math.min(3_200, params.maxTokens ?? 1_200));
+  const boundedPrompt = compactPromptForExternalProvider(params.userPrompt, promptBudget);
 
   for (const providerId of providers) {
     const cfg = PROVIDER_CONFIGS[providerId];
@@ -345,6 +349,7 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
           const payload: Record<string, unknown> = {
             model,
             temperature: 0.25,
+            max_tokens: maxOutTokens,
             messages: [
               { role: 'system', content: fullSystem },
               { role: 'user', content: userMessageContent },
@@ -435,7 +440,12 @@ export async function generateCouncilJsonViaOpenAiCompatibleFailover(params: {
       } catch (err) {
         lastError = err;
         const errText = err instanceof Error ? err.message : String(err);
-        if (/HTTP (401|402)\b|insufficient balance|OpenRouter Free Policy/i.test(errText)) {
+        // Immediately skip remaining models on the SAME provider on auth/billing/rate-limit/overload errors to avoid burning quota
+        if (
+          /HTTP (401|402|429|503)\b|insufficient balance|rate limit|quota|neurons|overloaded|OpenRouter Free Policy/i.test(
+            errText
+          )
+        ) {
           break;
         }
       }

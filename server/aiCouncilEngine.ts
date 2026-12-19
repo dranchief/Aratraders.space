@@ -1115,8 +1115,10 @@ async function generateCouncilContentWithRetry(params: {
   contents: string | Part[];
   primaryThinkingLevel: ThinkingLevel;
   externalVisionImages?: ExternalVisionImage[];
+  compactPrompt?: boolean;
+  maxOutputTokens?: number;
 }): Promise<{ text: string; parsed: ParsedCouncilOutput; modelUsed: string }> {
-  const systemInstruction = buildCouncilSystemPrompt();
+  const systemInstruction = buildCouncilSystemPrompt(Boolean(params.compactPrompt));
   const { textPrompt, hasBinaryMedia } = extractPlainTextFromContents(params.contents);
   const visionImages = Array.isArray(params.externalVisionImages) ? params.externalVisionImages : [];
   const pref = getPrimaryAiProviderPreference();
@@ -1134,6 +1136,9 @@ async function generateCouncilContentWithRetry(params: {
       !params.ai ||
       geminiCooling);
 
+  const externalMaxTokens = params.maxOutputTokens ?? (params.compactPrompt ? 1_000 : 2_000);
+  const externalPromptBudget = params.compactPrompt ? 8_500 : 20_000;
+
   let lastError: unknown = new Error('AI Council request did not complete.');
   let externalError: unknown = null;
 
@@ -1144,6 +1149,8 @@ async function generateCouncilContentWithRetry(params: {
         systemInstruction,
         userPrompt: textPrompt,
         images: visionImages,
+        maxTokens: externalMaxTokens,
+        maxPromptChars: externalPromptBudget,
       });
       const parsed = parseCouncilJsonOutput(ext.text);
       return { text: ext.text, parsed, modelUsed: ext.modelUsed };
@@ -1225,6 +1232,8 @@ async function generateCouncilContentWithRetry(params: {
       systemInstruction,
       userPrompt: textPrompt,
       images: visionImages,
+      maxTokens: externalMaxTokens,
+      maxPromptChars: externalPromptBudget,
     });
     const parsed = parseCouncilJsonOutput(ext.text);
     return { text: ext.text, parsed, modelUsed: ext.modelUsed };
@@ -1617,7 +1626,23 @@ async function runLiveActivityCouncilInspection(): Promise<void> {
   }
 }
 
-function buildCouncilSystemPrompt(): string {
+function buildCouncilSystemPrompt(compact = false): string {
+  if (compact) {
+    const shortRoster = AI_EXPERT_COUNCIL.map((e) => `${e.id} (${e.name}, ${e.title})`).join('; ');
+    return [
+      'You orchestrate Aratraders (https://aratraders.space) private 7-member PhD+ Executive AI Council reporting strictly to the Founder Admin (CEO).',
+      `COUNCIL ROLES: ${shortRoster}.`,
+      'STRICT HONESTY & REAL-DATA RULES:',
+      '- Report ONLY verified facts from the live telemetry provided below. NEVER fabricate metrics, balances, or actions.',
+      '- NEVER claim "zero errors" if `unresolvedErrorsCount > 0`. State the exact real error count and error summary honestly.',
+      '- NEVER claim you executed a server mutation, cleared chat, deleted records, or edited code unless that exact action is emitted in `"actions"`. If an action cannot be done via tools, say so honestly.',
+      '- Be radically honest about real-world limits, risks, and costs—never flatter or give fake yeses.',
+      '- Reply in the CEO’s language (natural crisp Swahili if CEO wrote Swahili; English if English).',
+      '- Format cleanly with short **BOLD HEADINGS** and `• ` bullets—never a dense wall of text.',
+      '- SELECTIVE REPLY: Have ONLY the 1 most relevant expert reply (1 turn in `dialogue`) unless a 2nd expert must add a critical missing risk/fact.',
+    ].join('\n');
+  }
+
   const roster = AI_EXPERT_COUNCIL.map(
     (e, idx) =>
       `${idx + 1}. id="${e.id}" | ${e.name} — ${e.title} (${e.credentials}). Mandate: ${e.mandate}`
@@ -3416,7 +3441,7 @@ async function tryExecuteDirectLocalCeoCommand(params: {
   store: AiCouncilStoreData;
   sessionId: string;
   cleanMessage: string;
-}): Promise<{ replyMsg: AiCouncilChatMessage; actionsExecuted: string[] } | null> {
+}): Promise<{ replyMsg: AiCouncilChatMessage; actionsExecuted: string[]; clearChat?: boolean } | null> {
   const { store, sessionId, cleanMessage } = params;
   if (!councilHostHooks) return null;
   const trimmed = cleanMessage.trim();
@@ -3825,6 +3850,41 @@ async function tryExecuteDirectLocalCeoCommand(params: {
     });
   }
 
+  // 12. Clear all chat history (REAL execution — archives messages safely & empties store.messages with 0 API tokens!)
+  if (
+    /^(clear|delete|wipe|reset|futa|safisha)\s+(all\s+)?(the\s+)?(chat|chats|messages|history|conversation|mazungumzo)(\s+(history|zote|yote|hapa|zilizopita))?[.!?]*$/i.test(
+      trimmed
+    ) ||
+    /^(safisha|futa)\s+(dirisha\s+la\s+)?(chat|mazungumzo)(\s+(yote|zote))?[.!?]*$/i.test(trimmed)
+  ) {
+    const prevCount = store.messages.length;
+    if (prevCount > 0) {
+      appendMessagesToCouncilArchive(
+        store.messages.map((m) => ({
+          id: m.id,
+          senderId: m.senderId,
+          senderName: m.senderName,
+          kind: m.kind,
+          content: m.content,
+          decisions: m.decisions,
+          actionsExecuted: m.actionsExecuted,
+          createdAt: m.createdAt,
+        }))
+      );
+    }
+    store.messages = [];
+    const unresolvedCount = store.errors.filter((e) => !e.resolved).length;
+    const reply = buildLocalReply({
+      roleId: 'coo_orchestrator',
+      content: isSwahili
+        ? `**MAZUNGUMZO YAMESAFISHWA KIKAMILIFU**\n\n• Jumbe **${prevCount}** zilizopita zimefutwa kwenye dirisha hili la chat na kuhifadhiwa salama kwenye Archive.\n• **Hali ya Makosa:** ${unresolvedCount === 0 ? '0 (Hakuna hitilafu)' : `${unresolvedCount} hayajatatuliwa`}.\n\nTuko tayari kuanza ukurasa mpya, CEO!`
+        : `**CHAT HISTORY CLEARED**\n\n• Removed **${prevCount}** previous message(s) from this chat window (safely archived to JSONL for audit).\n• **Unresolved Errors:** ${unresolvedCount}.\n\nReady for your next directive, CEO!`,
+      decisions: [`Cleared ${prevCount} chat message(s) directly on server & archived safely.`],
+      actionsExecuted: [`clear_council_chat: removed ${prevCount} message(s) (archived to JSONL)`],
+    });
+    return { ...reply, clearChat: true };
+  }
+
   return null;
 }
 
@@ -3905,10 +3965,14 @@ async function handleCeoCouncilMessageInternal(input: {
       cleanMessage,
     });
     if (localReply) {
-      if (!isRecentUnansweredRetry) {
-        store.messages.push(ceoMessage);
+      if (localReply.clearChat) {
+        store.messages = [localReply.replyMsg];
+      } else {
+        if (!isRecentUnansweredRetry) {
+          store.messages.push(ceoMessage);
+        }
+        store.messages.push(localReply.replyMsg);
       }
-      store.messages.push(localReply.replyMsg);
       store.schedule.lastGeminiError = null;
       store.schedule.lastGeminiModel = 'local-cpanel-command-engine';
       store.schedule.lastGeminiSuccessAt = Date.now();
@@ -3963,25 +4027,70 @@ async function handleCeoCouncilMessageInternal(input: {
     }
 
     const baseSnapshot = councilHostHooks ? councilHostHooks.getLiveSnapshot() : null;
+    const mergedErrorMap = new Map<string, LiveSystemErrorRecord>();
+    for (const err of baseSnapshot?.unresolvedErrors || []) {
+      if (!err.resolved) mergedErrorMap.set(err.id, err);
+    }
+    for (const err of store.errors) {
+      if (!err.resolved) mergedErrorMap.set(err.id, err);
+    }
+    const allUnresolvedErrors = Array.from(mergedErrorMap.values());
+    const totalUnresolvedErrors = allUnresolvedErrors.length;
+
+    const needsFullPrompt =
+      uploadedFiles.length > 0 ||
+      cleanMessage.length > 260 ||
+      /\b(code|edit|patch|fix|error|bug|css|theme|color|banner|page|button|seo|policy|privacy|fee|limit|partner|card|wallet|block|freeze|suspend|approve|reject|delete|trash|verdict|ahraxhy|bot|kill[- ]?switch|backup|rollback|deploy|restart|build|screenshot|audit|inspect|search|futa|hariri|badili|rekebisha|kosa|makosa|kadi|mshirika|washirika|ada|sera)\b/i.test(
+        cleanMessage
+      );
+
     const snapshot = baseSnapshot
-      ? {
-          ...baseSnapshot,
-          serverRuntime: baseSnapshot.serverRuntime
-            ? {
-                ...baseSnapshot.serverRuntime,
-                workspaceCodeEditable: isWorkspaceCodeEditable(),
-              }
-            : undefined,
-          liveUiConfig: getLiveSystemUiConfigOnServer(),
-          platformFeeOverrides: getPlatformFeeOverrides(),
-          recentCodeEdits: getWorkspaceCodeEditLog().slice(0, 8),
-        }
+      ? needsFullPrompt
+        ? {
+            ...baseSnapshot,
+            unresolvedErrorsCount: totalUnresolvedErrors,
+            councilUnresolvedErrors: allUnresolvedErrors.slice(0, 8).map((e) => ({
+              id: e.id,
+              code: e.code,
+              message: String(e.message || '').slice(0, 200),
+              severity: e.severity,
+              category: e.category,
+              endpoint: e.endpoint,
+            })),
+            serverRuntime: baseSnapshot.serverRuntime
+              ? {
+                  ...baseSnapshot.serverRuntime,
+                  workspaceCodeEditable: isWorkspaceCodeEditable(),
+                }
+              : undefined,
+            liveUiConfig: getLiveSystemUiConfigOnServer(),
+            platformFeeOverrides: getPlatformFeeOverrides(),
+            recentCodeEdits: getWorkspaceCodeEditLog().slice(0, 6),
+          }
+        : {
+            officialDomain: baseSnapshot.officialDomain,
+            officialPublicUrl: baseSnapshot.officialPublicUrl,
+            treasuryBalanceUsd: Number(baseSnapshot.treasuryCard?.balanceUsd || 0),
+            metrics: baseSnapshot.metrics,
+            unresolvedErrorsCount: totalUnresolvedErrors,
+            topUnresolvedErrors: allUnresolvedErrors.slice(0, 3).map((e) => ({
+              id: e.id,
+              code: e.code,
+              message: String(e.message || '').slice(0, 160),
+              endpoint: e.endpoint,
+            })),
+            autoReportsPaused: isAutoReportsPaused(store),
+            uptimeMinutes: baseSnapshot.serverRuntime?.serverUptimeMinutes ?? 0,
+            memoryUsedMb: baseSnapshot.serverRuntime?.memoryUsedMb ?? 0,
+          }
       : null;
 
-    const recentChat = store.messages.slice(-14).map((m) => ({
+    const chatWindowSize = needsFullPrompt ? 10 : 6;
+    const chatItemLimit = needsFullPrompt ? 800 : 320;
+    const recentChat = store.messages.slice(-chatWindowSize).map((m) => ({
       sender: `${m.senderName} (${m.senderId})`,
       to: m.replyToRole || 'all',
-      text: m.content,
+      text: String(m.content || '').slice(0, chatItemLimit),
       attachments: m.attachments?.map((a) => `${a.name} (${a.kind})`),
     }));
 
@@ -4012,13 +4121,16 @@ async function handleCeoCouncilMessageInternal(input: {
           ].join('\n')
         : '';
 
-    const memoryBlock = buildExecutiveMemoryPromptBlock(15);
+    const memoryBlock = buildExecutiveMemoryPromptBlock(needsFullPrompt ? 12 : 6);
     const prompt = [
       `CEO DIRECTIVE IN PRIVATE EXECUTIVE GROUP CHAT: "${cleanMessage}"`,
+      `EXACT VERIFIED UNRESOLVED ERRORS COUNT RIGHT NOW: ${totalUnresolvedErrors} (NEVER claim zero errors if this number is > 0).`,
       focusInstruction,
       attachmentDirective,
       'STRICT REAL-DATA-ONLY RULE: ZERO demo reports, ZERO simulated figures, ZERO fictional scenarios. Answer strictly from real verified live telemetry below.',
-      'FULL AUTHORITY EXECUTION RULE: If the CEO orders a UI change, theme/color/branding change, banner, SEO update, feature flag toggle, fee update, partner/card/user action, Ahraxhy Bot action, or source-code change, ACTUALLY EMIT the matching action(s) in "actions" so they execute immediately!',
+      needsFullPrompt
+        ? 'FULL AUTHORITY EXECUTION RULE: If the CEO orders a UI change, theme/color/branding change, banner, SEO update, feature flag toggle, fee update, partner/card/user action, Ahraxhy Bot action, or source-code change, ACTUALLY EMIT the matching action(s) in "actions" so they execute immediately!'
+        : 'CONCISE HONESTY RULE: Answer directly, accurately, and concisely without unnecessary filler.',
       'Match the CEO’s language naturally (if CEO wrote in Swahili, reply in crisp professional Swahili with exact technical/financial terms; if English, reply in English).',
       memoryBlock ? `\n${memoryBlock}` : '',
       '',
@@ -4033,8 +4145,15 @@ async function handleCeoCouncilMessageInternal(input: {
     const firstGen = await generateCouncilContentWithRetry({
       ai,
       contents: contentsPayload,
-      primaryThinkingLevel: uploadedFiles.length > 0 ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM,
+      primaryThinkingLevel:
+        uploadedFiles.length > 0
+          ? ThinkingLevel.HIGH
+          : needsFullPrompt
+          ? ThinkingLevel.MEDIUM
+          : ThinkingLevel.LOW,
       externalVisionImages,
+      compactPrompt: !needsFullPrompt,
+      maxOutputTokens: needsFullPrompt ? 2_000 : 1_000,
     });
     const allowDestructiveCeoCommand = isExplicitCeoDestructiveDirective(cleanMessage);
     let modelUsed = firstGen.modelUsed;
