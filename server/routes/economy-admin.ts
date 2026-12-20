@@ -16,8 +16,11 @@ import {
   POSTERS_DIR,
   VIDEOS_DIR,
   appendAuditLog,
+  createDatabaseBackup,
   generateId,
+  getStorageHealthSummary,
   hydrateVideo,
+  listDatabaseBackups,
   loadDb,
   safeDeleteMediaFile,
   saveDb,
@@ -894,6 +897,9 @@ export function registerEconomyAndAdminRoutes(app: Express): void {
     if (typeof req.body?.creatorSharePercent === 'number') {
       db.settings.creatorSharePercent = Math.max(10, Math.min(95, Math.round(req.body.creatorSharePercent)));
     }
+    if (typeof req.body?.maxVideoDurationSec === 'number') {
+      db.settings.maxVideoDurationSec = Math.max(15, Math.min(3600, Math.round(req.body.maxVideoDurationSec)));
+    }
     if (req.body?.newAnnouncement && typeof req.body.newAnnouncement.title === 'string') {
       db.settings.announcements.unshift({
         id: generateId('ann'),
@@ -908,10 +914,54 @@ export function registerEconomyAndAdminRoutes(app: Express): void {
       action: 'platform_settings_updated',
       targetType: 'settings',
       targetId: 'global',
-      details: 'Updated platform settings/categories/announcements',
+      details: `Updated settings (maxDuration=${db.settings.maxVideoDurationSec}s, share=${db.settings.creatorSharePercent}%)`,
       ip: getClientIp(req),
     });
     saveDb(db);
     res.json({ ok: true, settings: db.settings });
   });
+
+  app.get(
+    '/api/admin/storage-health',
+    requireRole(['super_admin', 'admin']),
+    (_req: AuthenticatedRequest, res: Response) => {
+      const db = loadDb();
+      res.json({
+        ok: true,
+        health: getStorageHealthSummary(db),
+        maxVideoDurationSec: db.settings.maxVideoDurationSec,
+      });
+    }
+  );
+
+  app.get(
+    '/api/admin/backups',
+    requireRole(['super_admin', 'admin']),
+    (_req: AuthenticatedRequest, res: Response) => {
+      res.json({ ok: true, backups: listDatabaseBackups() });
+    }
+  );
+
+  app.post(
+    '/api/admin/backups/create',
+    requireRole(['super_admin', 'admin']),
+    (req: AuthenticatedRequest, res: Response) => {
+      const db = loadDb();
+      const backup = createDatabaseBackup('admin');
+      if (!backup) {
+        res.status(500).json({ ok: false, error: 'Could not create database backup.' });
+        return;
+      }
+      appendAuditLog(db, {
+        actorId: req.authUser!.id,
+        action: 'database_backup_created',
+        targetType: 'backup',
+        targetId: backup.filename,
+        details: `${backup.sizeBytes} bytes`,
+        ip: getClientIp(req),
+      });
+      saveDb(db);
+      res.status(201).json({ ok: true, backup, backups: listDatabaseBackups() });
+    }
+  );
 }

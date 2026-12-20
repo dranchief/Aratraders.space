@@ -63,11 +63,24 @@ export interface VideoItem {
   duetOfVideoId?: string | null;
   stitchOfVideoId?: string | null;
   filterPreset?: string;
+  brightness?: number;
+  contrast?: number;
+  saturation?: number;
+  rotationDeg?: number;
+  cropAspect?: '9:16' | '1:1' | '4:5' | '16:9';
   speedRate?: number;
   overlayText?: string;
+  textAnimation?: 'none' | 'bounce' | 'pulse' | 'slide';
+  stickerOverlay?: string;
   subtitles?: string;
+  originalVolume?: number;
+  musicVolume?: number;
+  voiceOverUrl?: string | null;
+  soundStartSec?: number;
   trimStartSec?: number;
   trimEndSec?: number;
+  country?: string;
+  language?: string;
   isSponsored?: boolean;
   viewsCount: number;
   likesCount: number;
@@ -80,7 +93,55 @@ export interface VideoItem {
   isReposted: boolean;
   isOwner: boolean;
   createdAt: number;
+  updatedAt?: number;
   author: PublicUser;
+}
+
+export interface SoundLibraryItem {
+  title: string;
+  videosCount: number;
+  totalLikes: number;
+  sampleVideoId: string;
+  sampleVideoUrl: string;
+  samplePosterUrl: string | null;
+  creatorUsername: string;
+  creatorDisplayName: string;
+  durationSec: number;
+  isSaved: boolean;
+  isRecent: boolean;
+}
+
+export interface UploadProgressInfo {
+  percent: number;
+  phase: 'uploading' | 'processing' | 'publishing';
+  uploadedBytes: number;
+  totalBytes: number;
+  speedBytesPerSec: number;
+}
+
+export interface DatabaseBackupItem {
+  filename: string;
+  sizeBytes: number;
+  createdAt: number;
+}
+
+export interface StorageHealthSummary {
+  externalDataRootConfigured: boolean;
+  schemaVersion: number;
+  dbSizeBytes: number;
+  usersCount: number;
+  videosCount: number;
+  uploadRecordsCount: number;
+  missingMediaCount: number;
+  mediaStats: {
+    videos: { files: number; bytes: number };
+    posters: { files: number; bytes: number };
+    voiceovers: { files: number; bytes: number };
+    avatars: { files: number; bytes: number };
+  };
+  backupsCount: number;
+  latestBackupAt: number | null;
+  backups: DatabaseBackupItem[];
 }
 
 export interface CommentItem {

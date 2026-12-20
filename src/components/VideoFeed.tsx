@@ -7,18 +7,21 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
+  Edit3,
   Film,
   Flag,
   Gift,
   Heart,
   Link2,
   Loader2,
+  Maximize2,
   Megaphone,
   MessageCircle,
   Music2,
   Play,
   Plus,
   Radio,
+  RefreshCw,
   Repeat2,
   Scissors,
   Search,
@@ -33,18 +36,10 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatCompactCount, formatRelativeTime } from '../lib/api';
+import { buildVideoFilterCss, getTextAnimationClass } from '../lib/videoFilters';
 import type { GiftItem, PublicUser, VideoItem } from '../types';
 import { Avatar } from './Avatar';
 import { StoriesBar } from './StoriesBar';
-
-const FILTER_CSS_MAP: Record<string, string> = {
-  normal: 'none',
-  beauty: 'brightness(1.08) contrast(0.95) saturate(1.12)',
-  vivid: 'contrast(1.15) saturate(1.35)',
-  cinema: 'contrast(1.18) saturate(0.88) sepia(0.14)',
-  mono: 'grayscale(1) contrast(1.2)',
-  warm: 'sepia(0.26) saturate(1.28) brightness(1.04)',
-};
 
 interface AnnouncementItem {
   id: string;
@@ -56,6 +51,9 @@ interface AnnouncementItem {
 interface VideoFeedProps {
   videos: VideoItem[];
   loading: boolean;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   feedMode: 'foryou' | 'following' | 'friends';
   currentUser: PublicUser | null;
   muted: boolean;
@@ -128,17 +126,30 @@ function VideoSlide({
   onNotify,
 }: FeedCardProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const frameRef = useRef<HTMLDivElement | null>(null);
+  const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
   const lastTapRef = useRef<number>(0);
   const viewRecordedRef = useRef<boolean>(false);
 
   const [paused, setPaused] = useState(false);
   const [progress, setProgress] = useState(0);
   const [playbackRate, setPlaybackRate] = useState<number>(video.speedRate || 1);
+  const [volumeLevel, setVolumeLevel] = useState<number>(
+    typeof video.originalVolume === 'number' ? video.originalVolume / 100 : 1
+  );
+  const [showVolumeBar, setShowVolumeBar] = useState(false);
+  const [mediaError, setMediaError] = useState(false);
   const [showSubtitles, setShowSubtitles] = useState<boolean>(Boolean(video.subtitles));
   const [heartBurst, setHeartBurst] = useState<{ x: number; y: number; key: number } | null>(null);
 
   const [shareSheetOpen, setShareSheetOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [editPostOpen, setEditPostOpen] = useState(false);
+  const [editCaption, setEditCaption] = useState(video.caption);
+  const [editVisibility, setEditVisibility] = useState<'public' | 'followers' | 'private'>(
+    video.visibility
+  );
+  const [editSaving, setEditSaving] = useState(false);
   const [reporting, setReporting] = useState(false);
   const [reportReason, setReportReason] = useState('');
 
@@ -150,6 +161,7 @@ function VideoSlide({
     const el = videoRef.current;
     if (!el) return;
     el.playbackRate = playbackRate;
+    el.volume = Math.max(0, Math.min(1, volumeLevel));
     if (isActive) {
       el.muted = muted;
       if (video.trimStartSec && el.currentTime < video.trimStartSec) {
@@ -158,7 +170,14 @@ function VideoSlide({
       const playPromise = el.play();
       if (playPromise) {
         playPromise
-          .then(() => setPaused(false))
+          .then(() => {
+            setPaused(false);
+            setMediaError(false);
+            if (voiceAudioRef.current && video.voiceOverUrl && !muted) {
+              voiceAudioRef.current.currentTime = 0;
+              voiceAudioRef.current.play().catch(() => {});
+            }
+          })
           .catch(() => {
             el.muted = true;
             el.play().then(() => setPaused(false)).catch(() => setPaused(true));
@@ -167,15 +186,23 @@ function VideoSlide({
     } else {
       el.pause();
       el.currentTime = video.trimStartSec || 0;
+      voiceAudioRef.current?.pause();
       setPaused(false);
     }
-  }, [isActive, playbackRate, video.trimStartSec]);
+  }, [isActive, playbackRate, video.trimStartSec, video.voiceOverUrl]);
 
   useEffect(() => {
     if (videoRef.current) {
       videoRef.current.muted = muted;
+      videoRef.current.volume = Math.max(0, Math.min(1, volumeLevel));
     }
-  }, [muted]);
+    if (voiceAudioRef.current) {
+      voiceAudioRef.current.muted = muted;
+      if (!muted && isActive && !paused) {
+        voiceAudioRef.current.play().catch(() => {});
+      }
+    }
+  }, [muted, volumeLevel, isActive, paused]);
 
   useEffect(() => {
     if (!isActive || viewRecordedRef.current) return;
@@ -273,12 +300,12 @@ function VideoSlide({
   };
 
   const handleCopyShareLink = async () => {
-    const shareUrl = `${window.location.origin}/?v=${encodeURIComponent(video.id)}`;
+    const shareUrl = `${window.location.origin}/v/${encodeURIComponent(video.id)}`;
     try {
       if (navigator.clipboard) {
         await navigator.clipboard.writeText(shareUrl);
       }
-      onNotify('Video link copied.');
+      onNotify('Permanent video link copied.');
     } catch {
       onNotify(shareUrl);
     }
@@ -287,6 +314,34 @@ function VideoSlide({
       .recordShare(video.id)
       .then((res) => onVideoUpdated(video.id, { sharesCount: res.sharesCount }))
       .catch(() => {});
+  };
+
+  const handleSavePostEdits = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEditSaving(true);
+    try {
+      const res = await api.updateVideo(video.id, {
+        caption: editCaption,
+        visibility: editVisibility,
+      });
+      onVideoUpdated(video.id, res.video);
+      setEditPostOpen(false);
+      onNotify('Post updated.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not update post.');
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
+  const handleToggleFullscreen = () => {
+    const target = frameRef.current || videoRef.current;
+    if (!target) return;
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else if (typeof target.requestFullscreen === 'function') {
+      target.requestFullscreen().catch(() => {});
+    }
   };
 
   const handleDownload = () => {
@@ -460,11 +515,19 @@ function VideoSlide({
     );
   };
 
-  const filterCss = FILTER_CSS_MAP[video.filterPreset || 'normal'] || 'none';
+  const filterCss = buildVideoFilterCss({
+    filterPreset: video.filterPreset,
+    brightness: video.brightness,
+    contrast: video.contrast,
+    saturation: video.saturation,
+  });
 
   return (
     <article className="snap-start snap-always relative w-full h-[calc(100dvh-56px)] lg:h-[100dvh] lg:py-3 flex items-center justify-center shrink-0 bg-black">
-      <div className="relative w-full h-full lg:w-auto lg:aspect-[9/16] lg:max-w-[445px] lg:rounded-2xl overflow-hidden bg-black lg:border lg:border-white/10 shadow-2xl">
+      <div
+        ref={frameRef}
+        className="relative w-full h-full lg:w-auto lg:aspect-[9/16] lg:max-w-[445px] lg:rounded-2xl overflow-hidden bg-black lg:border lg:border-white/10 shadow-2xl"
+      >
         {/* Video Surface */}
         <div
           onClick={handleVideoTap}
@@ -477,7 +540,12 @@ function VideoSlide({
             loop
             playsInline
             preload={dataSaver ? 'none' : 'metadata'}
-            style={{ filter: filterCss }}
+            style={{
+              filter: filterCss,
+              transform: video.rotationDeg ? `rotate(${video.rotationDeg}deg)` : undefined,
+            }}
+            onError={() => setMediaError(true)}
+            onLoadedData={() => setMediaError(false)}
             onTimeUpdate={(e) => {
               const el = e.currentTarget;
               if (video.trimEndSec && video.trimEndSec > 0 && el.currentTime >= video.trimEndSec) {
@@ -490,16 +558,54 @@ function VideoSlide({
             className="w-full h-full object-cover"
           />
 
+          {video.voiceOverUrl && (
+            <audio ref={voiceAudioRef} src={video.voiceOverUrl} loop className="hidden" />
+          )}
+
           {/* Top & Bottom subtle cinematic contrast scrims */}
           <div className="pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-black/55 via-black/20 to-transparent" />
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-64 bg-gradient-to-t from-black/85 via-black/35 to-transparent" />
 
-          {/* Creator Text Overlay */}
+          {/* Network Error Auto-Recovery Overlay */}
+          {mediaError && (
+            <div
+              className="absolute inset-0 z-30 bg-black/80 flex flex-col items-center justify-center gap-3 p-6 text-center"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <p className="text-sm font-semibold text-white">Video stream interrupted</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setMediaError(false);
+                  if (videoRef.current) {
+                    videoRef.current.load();
+                    videoRef.current.play().catch(() => {});
+                  }
+                }}
+                className="h-10 px-5 rounded-full bg-[#fe2c55] text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> Retry playback
+              </button>
+            </div>
+          )}
+
+          {/* Creator Text Overlay (with saved animation) */}
           {video.overlayText && (
             <div className="pointer-events-none absolute top-20 inset-x-6 flex justify-center">
-              <span className="px-3 py-1.5 rounded-xl bg-black/65 backdrop-blur-sm text-white text-sm font-bold text-center shadow-lg">
+              <span
+                className={`px-3 py-1.5 rounded-xl bg-black/65 backdrop-blur-sm text-white text-sm font-bold text-center shadow-lg ${getTextAnimationClass(
+                  video.textAnimation
+                )}`}
+              >
                 {video.overlayText}
               </span>
+            </div>
+          )}
+
+          {/* Creator Sticker Overlay */}
+          {video.stickerOverlay && (
+            <div className="pointer-events-none absolute top-20 right-14 text-4xl drop-shadow-lg">
+              {video.stickerOverlay}
             </div>
           )}
 
@@ -531,18 +637,50 @@ function VideoSlide({
           )}
         </div>
 
-        {/* Subtle Mute / Sound button (top-right below overlay nav) */}
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleMute();
-          }}
-          aria-label={muted ? 'Unmute video' : 'Mute video'}
-          className="absolute top-16 lg:top-4 right-3 z-20 w-9 h-9 rounded-full bg-black/35 hover:bg-black/55 backdrop-blur-sm text-white flex items-center justify-center"
+        {/* Top-right Player Controls: Volume + Fullscreen */}
+        <div
+          className="absolute top-16 lg:top-4 right-3 z-20 flex items-center gap-1.5"
+          onClick={(e) => e.stopPropagation()}
         >
-          {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-        </button>
+          {showVolumeBar && !muted && (
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={volumeLevel}
+              onChange={(e) => setVolumeLevel(Number(e.target.value))}
+              aria-label="Volume"
+              className="w-20 accent-[#fe2c55]"
+            />
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              if (muted) {
+                onToggleMute();
+                setShowVolumeBar(true);
+              } else if (showVolumeBar) {
+                setShowVolumeBar(false);
+                onToggleMute();
+              } else {
+                setShowVolumeBar(true);
+              }
+            }}
+            aria-label={muted ? 'Unmute video' : 'Adjust volume or mute'}
+            className="w-9 h-9 rounded-full bg-black/35 hover:bg-black/55 backdrop-blur-sm text-white flex items-center justify-center"
+          >
+            {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+          </button>
+          <button
+            type="button"
+            onClick={handleToggleFullscreen}
+            aria-label="Toggle fullscreen"
+            className="w-9 h-9 rounded-full bg-black/35 hover:bg-black/55 backdrop-blur-sm text-white flex items-center justify-center"
+          >
+            <Maximize2 className="w-4 h-4" />
+          </button>
+        </div>
 
         {/* TikTok Right-side Floating Action Rail (matching Screenshot 155625) */}
         <div className="absolute right-2.5 bottom-4 z-20 flex flex-col items-center gap-4">
@@ -862,16 +1000,30 @@ function VideoSlide({
                     </button>
                   </>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShareSheetOpen(false);
-                      setConfirmDelete(true);
-                    }}
-                    className="px-3 h-9 rounded-xl bg-[#fe2c55]/20 text-[#fe2c55] inline-flex items-center gap-1.5"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" /> Delete video
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShareSheetOpen(false);
+                        setEditCaption(video.caption);
+                        setEditVisibility(video.visibility);
+                        setEditPostOpen(true);
+                      }}
+                      className="px-3 h-9 rounded-xl bg-white/10 text-white inline-flex items-center gap-1.5"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" /> Edit post
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShareSheetOpen(false);
+                        setConfirmDelete(true);
+                      }}
+                      className="px-3 h-9 rounded-xl bg-[#fe2c55]/20 text-[#fe2c55] inline-flex items-center gap-1.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Delete video
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -997,6 +1149,63 @@ function VideoSlide({
             </form>
           </div>
         )}
+        {/* Owner Edit Post Modal */}
+        {editPostOpen && (
+          <div className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-6">
+            <form
+              onSubmit={handleSavePostEdits}
+              className="w-full max-w-sm bg-[#16171b] border border-white/10 rounded-2xl p-5 space-y-3 text-white"
+            >
+              <h4 className="text-base font-bold">Edit post</h4>
+              <div>
+                <label className="block text-xs text-white/65 mb-1">Caption &amp; #hashtags</label>
+                <textarea
+                  rows={3}
+                  value={editCaption}
+                  onChange={(e) => setEditCaption(e.target.value)}
+                  maxLength={500}
+                  className="w-full rounded-xl bg-white/10 border border-white/10 p-3 text-sm text-white focus:outline-none focus:border-[#fe2c55]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-white/65 mb-1">Visibility</label>
+                <select
+                  value={editVisibility}
+                  onChange={(e) =>
+                    setEditVisibility(e.target.value as 'public' | 'followers' | 'private')
+                  }
+                  className="w-full h-10 rounded-xl bg-white/10 border border-white/10 px-3 text-sm text-white"
+                >
+                  <option value="public" className="text-black">
+                    Public (Everyone)
+                  </option>
+                  <option value="followers" className="text-black">
+                    Followers only
+                  </option>
+                  <option value="private" className="text-black">
+                    Private (Only me)
+                  </option>
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setEditPostOpen(false)}
+                  className="h-10 rounded-xl bg-white/10 text-sm"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={editSaving}
+                  className="h-10 rounded-xl bg-[#fe2c55] text-sm font-semibold disabled:opacity-50"
+                >
+                  {editSaving ? 'Saving...' : 'Save changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
       </div>
     </article>
   );
@@ -1005,6 +1214,9 @@ function VideoSlide({
 export function VideoFeed({
   videos,
   loading,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
   feedMode,
   currentUser,
   muted,
@@ -1077,6 +1289,9 @@ export function VideoFeed({
     const clamped = Math.max(0, Math.min(videos.length - 1, idx));
     if (clamped !== activeIndex) {
       setActiveIndex(clamped);
+    }
+    if (hasMore && !loadingMore && onLoadMore && clamped >= videos.length - 3) {
+      onLoadMore();
     }
   };
 

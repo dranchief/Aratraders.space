@@ -2,6 +2,7 @@ import type {
   CoinPack,
   CommentItem,
   ConversationItem,
+  DatabaseBackupItem,
   DirectMessageItem,
   GiftItem,
   HashtagStat,
@@ -14,7 +15,10 @@ import type {
   PublicUser,
   SessionInfo,
   SocialLinks,
+  SoundLibraryItem,
+  StorageHealthSummary,
   StoryItem,
+  UploadProgressInfo,
   UserPreferences,
   UserRole,
   VideoItem,
@@ -38,6 +42,7 @@ async function apiRequest<T>(
     method?: string;
     body?: unknown;
     isFormData?: boolean;
+    signal?: AbortSignal;
   } = {}
 ): Promise<T> {
   const headers: Record<string, string> = {
@@ -59,6 +64,7 @@ async function apiRequest<T>(
     headers,
     body,
     credentials: 'include',
+    signal: options.signal,
   });
 
   const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string } & T;
@@ -95,6 +101,8 @@ export const api = {
       videosCount: number;
       liveRoomsCount: number;
       maxVideoMb: number;
+      maxVideoDurationSec?: number;
+      externalStorageActive?: boolean;
       categories: string[];
       announcements: Array<{ id: string; title: string; body: string; createdAt: number }>;
     }>('/api/health'),
@@ -202,18 +210,73 @@ export const api = {
 
   // ── Videos & Social Interactions ──────────────────────────────────────────
   getVideos: (
-    params: { tab?: 'foryou' | 'following' | 'explore'; tag?: string; category?: string; q?: string } = {}
+    params: {
+      tab?: 'foryou' | 'following' | 'explore' | 'trending' | 'latest';
+      tag?: string;
+      category?: string;
+      sound?: string;
+      country?: string;
+      language?: string;
+      q?: string;
+      cursor?: string;
+      limit?: number;
+    } = {}
   ) => {
     const sp = new URLSearchParams();
     if (params.tab) sp.set('tab', params.tab);
     if (params.tag) sp.set('tag', params.tag);
     if (params.category) sp.set('category', params.category);
+    if (params.sound) sp.set('sound', params.sound);
+    if (params.country) sp.set('country', params.country);
+    if (params.language) sp.set('language', params.language);
     if (params.q) sp.set('q', params.q);
-    return apiRequest<{ ok: true; videos: VideoItem[] }>(`/api/videos?${sp.toString()}`);
+    if (params.cursor) sp.set('cursor', params.cursor);
+    if (params.limit) sp.set('limit', String(params.limit));
+    return apiRequest<{
+      ok: true;
+      videos: VideoItem[];
+      totalCount?: number;
+      hasMore?: boolean;
+      nextCursor?: string | null;
+    }>(`/api/videos?${sp.toString()}`);
   },
+
+  getMyVideos: (status: 'all' | 'published' | 'draft' | 'scheduled' = 'all') =>
+    apiRequest<{ ok: true; videos: VideoItem[] }>(
+      `/api/videos/mine?status=${encodeURIComponent(status)}`
+    ),
+
+  getRelatedVideos: (id: string) =>
+    apiRequest<{ ok: true; videos: VideoItem[] }>(
+      `/api/videos/${encodeURIComponent(id)}/related`
+    ),
 
   getVideoById: (id: string) =>
     apiRequest<{ ok: true; video: VideoItem }>(`/api/videos/${encodeURIComponent(id)}`),
+
+  updateVideo: (
+    id: string,
+    payload: {
+      caption?: string;
+      soundTitle?: string;
+      category?: string;
+      visibility?: 'public' | 'followers' | 'private';
+      status?: 'published' | 'draft';
+      allowComments?: boolean;
+      allowDuet?: boolean;
+      allowStitch?: boolean;
+      allowDownload?: boolean;
+      overlayText?: string;
+      subtitles?: string;
+      filterPreset?: string;
+      country?: string;
+      language?: string;
+    }
+  ) =>
+    apiRequest<{ ok: true; video: VideoItem }>(`/api/videos/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: payload,
+    }),
 
   publishDraft: (id: string) =>
     apiRequest<{ ok: true; video: VideoItem }>(`/api/videos/${encodeURIComponent(id)}/publish`, {
@@ -223,6 +286,22 @@ export const api = {
   deleteVideo: (id: string) =>
     apiRequest<{ ok: true; deletedId: string }>(`/api/videos/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    }),
+
+  // ── Sound Library (Real Public Creator Audio) ─────────────────────────────
+  getSounds: (q = '') =>
+    apiRequest<{
+      ok: true;
+      trending: SoundLibraryItem[];
+      recommended: SoundLibraryItem[];
+      saved: SoundLibraryItem[];
+      recent: SoundLibraryItem[];
+    }>(`/api/sounds${q ? `?q=${encodeURIComponent(q)}` : ''}`),
+
+  toggleSaveSound: (title: string) =>
+    apiRequest<{ ok: true; saved: boolean; savedSounds: string[] }>('/api/sounds/save', {
+      method: 'POST',
+      body: { title },
     }),
 
   toggleLike: (id: string) =>
@@ -386,13 +465,32 @@ export const api = {
       categories: string[];
       searchHistory: string[];
     }>('/api/discover/overview'),
-  search: (q: string) =>
+  getSearchSuggestions: (q = '') =>
     apiRequest<{
+      ok: true;
+      suggestions: Array<{
+        type: 'hashtag' | 'user' | 'sound' | 'category';
+        label: string;
+        query: string;
+      }>;
+    }>(`/api/search/suggestions?q=${encodeURIComponent(q)}`),
+  search: (
+    q: string,
+    filters: { country?: string; language?: string; category?: string } = {}
+  ) => {
+    const sp = new URLSearchParams();
+    sp.set('q', q);
+    if (filters.country && filters.country !== 'all') sp.set('country', filters.country);
+    if (filters.language && filters.language !== 'all') sp.set('language', filters.language);
+    if (filters.category && filters.category !== 'all') sp.set('category', filters.category);
+    return apiRequest<{
       ok: true;
       users: PublicUser[];
       videos: VideoItem[];
       sounds: Array<{ title: string; videosCount: number }>;
-    }>(`/api/search?q=${encodeURIComponent(q)}`),
+      hashtags?: Array<{ tag: string; videosCount: number }>;
+    }>(`/api/search?${sp.toString()}`);
+  },
   clearSearchHistory: () => apiRequest<{ ok: true }>('/api/search/history', { method: 'DELETE' }),
 
   // ── Notifications ─────────────────────────────────────────────────────────
@@ -692,6 +790,7 @@ export const api = {
         announcements: Array<{ id: string; title: string; body: string; active: boolean; createdAt: number }>;
         coinRateUsdCentsPer100: number;
         creatorSharePercent: number;
+        maxVideoDurationSec?: number;
       };
       auditLogs: Array<{
         id: string;
@@ -730,28 +829,68 @@ export const api = {
     categories?: string[];
     featuredHashtags?: string[];
     creatorSharePercent?: number;
+    maxVideoDurationSec?: number;
     newAnnouncement?: { title: string; body: string };
   }) => apiRequest<{ ok: true }>('/api/admin/settings', { method: 'PATCH', body: payload }),
+  getAdminStorageHealth: () =>
+    apiRequest<{
+      ok: true;
+      health: StorageHealthSummary;
+      maxVideoDurationSec: number;
+    }>('/api/admin/storage-health'),
+  getAdminBackups: () =>
+    apiRequest<{ ok: true; backups: DatabaseBackupItem[] }>('/api/admin/backups'),
+  createAdminBackup: () =>
+    apiRequest<{ ok: true; backup: DatabaseBackupItem; backups: DatabaseBackupItem[] }>(
+      '/api/admin/backups/create',
+      { method: 'POST' }
+    ),
 
-  // ── Resumable Chunked Video Upload with Live Progress & Auto-Retry ───────
+  // ── Resumable Chunked Video Upload with Live Speed, Cancellation & Idempotency ─
   uploadVideoWithProgress: async (
     formData: FormData,
-    onProgress: (pct: number) => void
-  ): Promise<{ ok: true; video: VideoItem }> => {
+    onProgress: (pct: number, info?: UploadProgressInfo) => void,
+    options: { signal?: AbortSignal; idempotencyKey?: string } = {}
+  ): Promise<{ ok: true; video: VideoItem; deduplicated?: boolean }> => {
     const videoEntry = formData.get('video');
     if (!(videoEntry instanceof Blob)) {
       throw new Error('Select or record a video file before posting.');
     }
+    const signal = options.signal;
+    const ensureNotAborted = () => {
+      if (signal?.aborted) {
+        throw new DOMException('Upload cancelled by user.', 'AbortError');
+      }
+    };
+    ensureNotAborted();
 
-    const CHUNK_SIZE = Math.floor(1.2 * 1024 * 1024); // 1.2 MB — safe on cPanel Apache/LiteSpeed & fast on 5G
+    const CHUNK_SIZE = Math.floor(1.2 * 1024 * 1024); // 1.2 MB — safe on cPanel & fast on 5G
     const totalSize = videoEntry.size;
     const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
     const mimeType = (videoEntry.type || 'video/mp4').split(';')[0].trim().toLowerCase();
+    const startedAt = performance.now();
 
-    onProgress(1);
+    const emit = (
+      percent: number,
+      phase: UploadProgressInfo['phase'],
+      bytesDone: number
+    ) => {
+      const elapsedSec = Math.max(0.25, (performance.now() - startedAt) / 1000);
+      const speedBytesPerSec = phase === 'uploading' ? Math.round(bytesDone / elapsedSec) : 0;
+      onProgress(percent, {
+        percent,
+        phase,
+        uploadedBytes: Math.min(totalSize, bytesDone),
+        totalBytes: totalSize,
+        speedBytesPerSec,
+      });
+    };
+
+    emit(1, 'uploading', 0);
     const initRes = await apiRequest<{ ok: true; uploadId: string }>('/api/videos/upload/init', {
       method: 'POST',
       body: { mimeType, totalSize, totalChunks },
+      signal,
     });
 
     const uploadId = initRes.uploadId;
@@ -759,12 +898,22 @@ export const api = {
 
     const uploadSingleChunk = (chunkIndex: number, blob: Blob): Promise<void> =>
       new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new DOMException('Upload cancelled by user.', 'AbortError'));
+          return;
+        }
         const chunkFd = new FormData();
         chunkFd.append('uploadId', uploadId);
         chunkFd.append('chunkIndex', String(chunkIndex));
         chunkFd.append('chunk', blob, `chunk_${chunkIndex}.part`);
 
         const xhr = new XMLHttpRequest();
+        const onAbort = () => {
+          xhr.abort();
+          reject(new DOMException('Upload cancelled by user.', 'AbortError'));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+
         xhr.open('POST', '/api/videos/upload/chunk', true);
         xhr.withCredentials = true;
         xhr.timeout = 45000;
@@ -775,11 +924,12 @@ export const api = {
         xhr.upload.onprogress = (ev) => {
           if (ev.lengthComputable) {
             const currentTotal = uploadedBytes + ev.loaded;
-            const pct = Math.min(95, Math.max(2, Math.round((currentTotal / totalSize) * 95)));
-            onProgress(pct);
+            const pct = Math.min(92, Math.max(2, Math.round((currentTotal / totalSize) * 92)));
+            emit(pct, 'uploading', currentTotal);
           }
         };
         xhr.onload = () => {
+          signal?.removeEventListener('abort', onAbort);
           if (xhr.status >= 200 && xhr.status < 300) {
             resolve();
             return;
@@ -791,26 +941,35 @@ export const api = {
             reject(new Error(`Chunk ${chunkIndex + 1} failed (${xhr.status})`));
           }
         };
-        xhr.onerror = () => reject(new Error('Network interrupted during chunk upload.'));
-        xhr.ontimeout = () => reject(new Error('Chunk upload timed out.'));
+        xhr.onerror = () => {
+          signal?.removeEventListener('abort', onAbort);
+          reject(new Error('Network interrupted during chunk upload.'));
+        };
+        xhr.ontimeout = () => {
+          signal?.removeEventListener('abort', onAbort);
+          reject(new Error('Chunk upload timed out.'));
+        };
         xhr.send(chunkFd);
       });
 
     for (let i = 0; i < totalChunks; i++) {
+      ensureNotAborted();
       const start = i * CHUNK_SIZE;
       const end = Math.min(totalSize, start + CHUNK_SIZE);
       const slice = videoEntry.slice(start, end);
 
       let lastErr: unknown = null;
       for (let attempt = 0; attempt < 3; attempt++) {
+        ensureNotAborted();
         try {
           await uploadSingleChunk(i, slice);
           lastErr = null;
           break;
         } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
           lastErr = err;
           if (attempt < 2) {
-            await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+            await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
           }
         }
       }
@@ -818,12 +977,18 @@ export const api = {
         throw lastErr instanceof Error ? lastErr : new Error('Video upload failed. Please try again.');
       }
       uploadedBytes += slice.size;
-      onProgress(Math.min(96, Math.round((uploadedBytes / totalSize) * 95)));
+      emit(Math.min(93, Math.round((uploadedBytes / totalSize) * 92)), 'uploading', uploadedBytes);
     }
 
-    // Complete upload with metadata + optional compressed poster
+    ensureNotAborted();
+    emit(95, 'processing', totalSize);
+
+    // Complete upload with metadata + optional compressed poster + optional voiceover
     const completeFd = new FormData();
     completeFd.append('uploadId', uploadId);
+    if (options.idempotencyKey && !formData.get('idempotencyKey')) {
+      completeFd.append('idempotencyKey', options.idempotencyKey);
+    }
     for (const [key, value] of formData.entries()) {
       if (key === 'video') continue;
       if (key === 'poster' && value instanceof File) {
@@ -838,13 +1003,18 @@ export const api = {
       }
     }
 
-    onProgress(98);
-    const completeRes = await apiRequest<{ ok: true; video: VideoItem }>('/api/videos/upload/complete', {
-      method: 'POST',
-      body: completeFd,
-      isFormData: true,
-    });
-    onProgress(100);
+    ensureNotAborted();
+    emit(98, 'publishing', totalSize);
+    const completeRes = await apiRequest<{ ok: true; video: VideoItem; deduplicated?: boolean }>(
+      '/api/videos/upload/complete',
+      {
+        method: 'POST',
+        body: completeFd,
+        isFormData: true,
+        signal,
+      }
+    );
+    emit(100, 'publishing', totalSize);
     return completeRes;
   },
 };

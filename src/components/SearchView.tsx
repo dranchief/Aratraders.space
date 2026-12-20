@@ -5,10 +5,13 @@ import {
   ChevronDown,
   Clock,
   Film,
+  Globe,
+  Hash,
   Heart,
   Loader2,
   Music2,
   Search,
+  User,
   X,
 } from 'lucide-react';
 import { api, formatCompactCount } from '../lib/api';
@@ -22,6 +25,26 @@ interface SearchViewProps {
   onOpenProfile: (username: string) => void;
 }
 
+const REGION_OPTIONS = [
+  { code: 'all', label: 'Worldwide' },
+  { code: 'TZ', label: 'Tanzania' },
+  { code: 'KE', label: 'Kenya' },
+  { code: 'UG', label: 'Uganda' },
+  { code: 'NG', label: 'Nigeria' },
+  { code: 'ZA', label: 'South Africa' },
+  { code: 'US', label: 'USA' },
+  { code: 'GB', label: 'UK' },
+];
+
+const LANGUAGE_OPTIONS = [
+  { code: 'all', label: 'All languages' },
+  { code: 'en', label: 'English' },
+  { code: 'sw', label: 'Swahili' },
+  { code: 'fr', label: 'French' },
+  { code: 'ar', label: 'Arabic' },
+  { code: 'es', label: 'Spanish' },
+];
+
 export function SearchView({
   initialQuery = '',
   onBack,
@@ -31,18 +54,24 @@ export function SearchView({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [query, setQuery] = useState(initialQuery);
   const [submittedQuery, setSubmittedQuery] = useState(initialQuery.trim());
-  const [tab, setTab] = useState<'top' | 'videos' | 'users' | 'sounds'>('top');
+  const [tab, setTab] = useState<'top' | 'videos' | 'users' | 'sounds' | 'hashtags'>('top');
+  const [countryFilter, setCountryFilter] = useState('all');
+  const [languageFilter, setLanguageFilter] = useState('all');
 
   const [history, setHistory] = useState<string[]>([]);
   const [showAllHistory, setShowAllHistory] = useState(false);
   const [hashtags, setHashtags] = useState<HashtagStat[]>([]);
   const [suggestedCreators, setSuggestedCreators] = useState<PublicUser[]>([]);
   const [popularSounds, setPopularSounds] = useState<Array<{ title: string; videosCount: number }>>([]);
+  const [liveSuggestions, setLiveSuggestions] = useState<
+    Array<{ type: 'hashtag' | 'user' | 'sound' | 'category'; label: string; query: string }>
+  >([]);
 
   const [loading, setLoading] = useState(false);
   const [videos, setVideos] = useState<VideoItem[]>([]);
   const [users, setUsers] = useState<PublicUser[]>([]);
   const [sounds, setSounds] = useState<Array<{ title: string; videosCount: number }>>([]);
+  const [matchedTags, setMatchedTags] = useState<Array<{ tag: string; videosCount: number }>>([]);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -60,21 +89,48 @@ export function SearchView({
       .catch(() => {});
   }, []);
 
-  const executeSearch = async (term: string) => {
+  // Debounced live autocomplete suggestions while typing
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed || trimmed === submittedQuery) {
+      setLiveSuggestions([]);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      api
+        .getSearchSuggestions(trimmed)
+        .then((res) => setLiveSuggestions(res.suggestions || []))
+        .catch(() => setLiveSuggestions([]));
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [query, submittedQuery]);
+
+  const executeSearch = async (
+    term: string,
+    overrides?: { country?: string; language?: string }
+  ) => {
     const clean = term.trim();
+    const nextCountry = overrides?.country ?? countryFilter;
+    const nextLanguage = overrides?.language ?? languageFilter;
     setSubmittedQuery(clean);
+    setLiveSuggestions([]);
     if (!clean) {
       setVideos([]);
       setUsers([]);
       setSounds([]);
+      setMatchedTags([]);
       return;
     }
     setLoading(true);
     try {
-      const res = await api.search(clean);
+      const res = await api.search(clean, {
+        country: nextCountry,
+        language: nextLanguage,
+      });
       setVideos(res.videos || []);
       setUsers(res.users || []);
       setSounds(res.sounds || []);
+      setMatchedTags(res.hashtags || []);
       setHistory((prev) =>
         [clean, ...prev.filter((h) => h.toLowerCase() !== clean.toLowerCase())].slice(0, 15)
       );
@@ -82,6 +138,7 @@ export function SearchView({
       setVideos([]);
       setUsers([]);
       setSounds([]);
+      setMatchedTags([]);
     } finally {
       setLoading(false);
     }
@@ -105,7 +162,6 @@ export function SearchView({
     await api.clearSearchHistory().catch(() => {});
   };
 
-  // Build real "You may like" suggestions purely from real server hashtags, sounds, and creators
   const suggestions: Array<{ label: string; query: string }> = [
     ...hashtags.map((h) => ({ label: `#${h.tag}`, query: `#${h.tag}` })),
     ...popularSounds.map((s) => ({ label: s.title, query: s.title })),
@@ -124,7 +180,6 @@ export function SearchView({
   return (
     <div className="min-h-[100dvh] bg-[var(--surface-0)] text-[var(--text-primary)] pb-20 lg:pb-12">
       <div className="max-w-3xl mx-auto">
-        {/* Top TikTok Search Header (matching Screenshot 160039) */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -153,7 +208,7 @@ export function SearchView({
                   setSubmittedQuery('');
                 }
               }}
-              placeholder="Search videos, creators, sounds..."
+              placeholder="Search videos, @users, #hashtags, or paste video link..."
               className="w-full h-10 rounded-lg bg-[var(--surface-1)] pl-9 pr-9 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
             {query && (
@@ -162,6 +217,7 @@ export function SearchView({
                 onClick={() => {
                   setQuery('');
                   setSubmittedQuery('');
+                  setLiveSuggestions([]);
                   inputRef.current?.focus();
                 }}
                 aria-label="Clear input"
@@ -180,7 +236,35 @@ export function SearchView({
           </button>
         </form>
 
-        {/* Empty Query State: Recent History + "You may like" */}
+        {/* Live autocomplete suggestions while typing */}
+        {liveSuggestions.length > 0 && (
+          <div className="border-b border-[var(--border-subtle)] bg-[var(--surface-0)] px-3 py-1.5">
+            {liveSuggestions.map((s) => (
+              <button
+                key={`${s.type}:${s.label}`}
+                type="button"
+                onClick={() => {
+                  setQuery(s.query);
+                  void executeSearch(s.query);
+                }}
+                className="w-full min-h-[42px] flex items-center gap-3 px-2 rounded-lg hover:bg-[var(--surface-1)] text-left text-sm"
+              >
+                {s.type === 'hashtag' ? (
+                  <Hash className="w-4 h-4 text-[#fe2c55] shrink-0" />
+                ) : s.type === 'user' ? (
+                  <User className="w-4 h-4 text-sky-500 shrink-0" />
+                ) : s.type === 'sound' ? (
+                  <Music2 className="w-4 h-4 text-amber-500 shrink-0" />
+                ) : (
+                  <Search className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+                )}
+                <span className="truncate flex-1">{s.label}</span>
+                <span className="text-[11px] text-[var(--text-muted)] capitalize">{s.type}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
         {!submittedQuery ? (
           <div className="px-4 py-3 space-y-6">
             {history.length > 0 && (
@@ -239,7 +323,7 @@ export function SearchView({
             )}
 
             <section className="space-y-2.5">
-              <h2 className="text-[15px] font-bold text-[var(--text-primary)]">You may like</h2>
+              <h2 className="text-[15px] font-bold text-[var(--text-primary)]">Trending worldwide</h2>
               {suggestions.length === 0 ? (
                 <p className="text-sm text-[var(--text-muted)] py-6 text-center">
                   No trending topics yet. As real creators upload videos and hashtags, trending suggestions will appear here.
@@ -265,14 +349,15 @@ export function SearchView({
             </section>
           </div>
         ) : (
-          /* Active Search Results */
           <div>
-            <div className="flex items-center border-b border-[var(--border-subtle)] px-3">
+            {/* Result Type Tabs */}
+            <div className="flex items-center border-b border-[var(--border-subtle)] px-2 overflow-x-auto no-scrollbar">
               {(
                 [
                   { id: 'top', label: 'Top' },
                   { id: 'videos', label: `Videos (${videos.length})` },
                   { id: 'users', label: `Users (${users.length})` },
+                  { id: 'hashtags', label: `Tags (${matchedTags.length})` },
                   { id: 'sounds', label: `Sounds (${sounds.length})` },
                 ] as const
               ).map((t) => (
@@ -280,7 +365,7 @@ export function SearchView({
                   key={t.id}
                   type="button"
                   onClick={() => setTab(t.id)}
-                  className={`flex-1 min-h-[42px] text-xs font-semibold border-b-2 transition-colors whitespace-nowrap ${
+                  className={`flex-1 min-h-[42px] px-2 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap ${
                     tab === t.id
                       ? 'border-[var(--text-primary)] text-[var(--text-primary)]'
                       : 'border-transparent text-[var(--text-muted)]'
@@ -289,6 +374,43 @@ export function SearchView({
                   {t.label}
                 </button>
               ))}
+            </div>
+
+            {/* Region & Language Filters */}
+            <div className="flex items-center gap-2 px-3 py-2 border-b border-[var(--border-subtle)] overflow-x-auto no-scrollbar">
+              <Globe className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+              <select
+                aria-label="Filter by region"
+                value={countryFilter}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setCountryFilter(val);
+                  void executeSearch(submittedQuery, { country: val });
+                }}
+                className="h-8 px-2 rounded-lg bg-[var(--surface-1)] border border-[var(--border-subtle)] text-xs text-[var(--text-primary)]"
+              >
+                {REGION_OPTIONS.map((r) => (
+                  <option key={r.code} value={r.code}>
+                    {r.label}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Filter by language"
+                value={languageFilter}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setLanguageFilter(val);
+                  void executeSearch(submittedQuery, { language: val });
+                }}
+                className="h-8 px-2 rounded-lg bg-[var(--surface-1)] border border-[var(--border-subtle)] text-xs text-[var(--text-primary)]"
+              >
+                {LANGUAGE_OPTIONS.map((l) => (
+                  <option key={l.code} value={l.code}>
+                    {l.label}
+                  </option>
+                ))}
+              </select>
             </div>
 
             {loading ? (
@@ -300,7 +422,7 @@ export function SearchView({
                 {(tab === 'top' || tab === 'users') && users.length > 0 && (
                   <div className="space-y-2.5">
                     {tab === 'top' && (
-                      <h3 className="text-xs font-bold text-[var(--text-muted)]">Users</h3>
+                      <h3 className="text-xs font-bold text-[var(--text-muted)]">Creators</h3>
                     )}
                     {users.map((u) => (
                       <button
@@ -321,6 +443,37 @@ export function SearchView({
                         </div>
                       </button>
                     ))}
+                  </div>
+                )}
+
+                {(tab === 'top' || tab === 'hashtags') && matchedTags.length > 0 && (
+                  <div className="space-y-2">
+                    {tab === 'top' && (
+                      <h3 className="text-xs font-bold text-[var(--text-muted)]">Hashtags</h3>
+                    )}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {matchedTags.map((h) => (
+                        <button
+                          key={h.tag}
+                          type="button"
+                          onClick={() => {
+                            setQuery(`#${h.tag}`);
+                            void executeSearch(`#${h.tag}`);
+                          }}
+                          className="flex items-center gap-3 p-2.5 rounded-xl bg-[var(--surface-1)] text-left hover:bg-[var(--surface-2)]"
+                        >
+                          <span className="w-9 h-9 rounded-lg bg-[#fe2c55]/15 text-[#fe2c55] flex items-center justify-center shrink-0">
+                            <Hash className="w-4 h-4" />
+                          </span>
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold truncate">#{h.tag}</p>
+                            <p className="text-xs text-[var(--text-muted)]">
+                              {h.videosCount} {h.videosCount === 1 ? 'post' : 'posts'}
+                            </p>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
 
@@ -364,7 +517,7 @@ export function SearchView({
                         onClick={() => onSelectVideo(v, videos)}
                         className="text-left space-y-1.5"
                       >
-                        <div className="aspect-[3/4] rounded-xl overflow-hidden bg-black">
+                        <div className="aspect-[3/4] rounded-xl overflow-hidden bg-black relative">
                           {v.posterUrl ? (
                             <img
                               src={v.posterUrl}
@@ -380,6 +533,12 @@ export function SearchView({
                               preload="metadata"
                               className="w-full h-full object-cover"
                             />
+                          )}
+                          {v.durationSec > 0 && (
+                            <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/65 text-white text-[10px] font-semibold tabular-nums">
+                              {Math.floor(v.durationSec / 60)}:
+                              {String(Math.floor(v.durationSec % 60)).padStart(2, '0')}
+                            </span>
                           )}
                         </div>
                         {v.caption && (
@@ -398,17 +557,20 @@ export function SearchView({
                   </div>
                 )}
 
-                {videos.length === 0 && users.length === 0 && sounds.length === 0 && (
-                  <div className="py-16 text-center space-y-2">
-                    <Film className="w-9 h-9 text-[var(--text-muted)] opacity-50 mx-auto" />
-                    <p className="text-sm font-semibold text-[var(--text-primary)]">
-                      No results for "{submittedQuery}"
-                    </p>
-                    <p className="text-xs text-[var(--text-muted)]">
-                      Try another keyword, username, or hashtag.
-                    </p>
-                  </div>
-                )}
+                {videos.length === 0 &&
+                  users.length === 0 &&
+                  sounds.length === 0 &&
+                  matchedTags.length === 0 && (
+                    <div className="py-16 text-center space-y-2">
+                      <Film className="w-9 h-9 text-[var(--text-muted)] opacity-50 mx-auto" />
+                      <p className="text-sm font-semibold text-[var(--text-primary)]">
+                        No results for "{submittedQuery}"
+                      </p>
+                      <p className="text-xs text-[var(--text-muted)]">
+                        Try another keyword, username, hashtag, or clear region filters.
+                      </p>
+                    </div>
+                  )}
               </div>
             )}
           </div>

@@ -2,10 +2,13 @@ import { useEffect, useState } from 'react';
 import {
   BadgeCheck,
   Coins,
+  Database,
   Flag,
   Gift,
+  HardDrive,
   KeyRound,
   Loader2,
+  Save,
   ScrollText,
   Settings,
   Shield,
@@ -13,7 +16,14 @@ import {
   Users,
 } from 'lucide-react';
 import { api, formatRelativeTime } from '../lib/api';
-import type { GiftItem, PayoutRequestItem, PublicUser, UserRole, WalletTransaction } from '../types';
+import type {
+  GiftItem,
+  PayoutRequestItem,
+  PublicUser,
+  StorageHealthSummary,
+  UserRole,
+  WalletTransaction,
+} from '../types';
 
 interface AdminPanelProps {
   currentUser: PublicUser | null;
@@ -28,7 +38,7 @@ export function AdminPanel({
   onCurrentUserUpdated,
   onNotify,
 }: AdminPanelProps) {
-  const [tab, setTab] = useState<'users' | 'reports' | 'finance' | 'settings' | 'audit'>('users');
+  const [tab, setTab] = useState<'users' | 'reports' | 'finance' | 'settings' | 'storage' | 'audit'>('users');
   const [loading, setLoading] = useState(true);
   const [bootstrap, setBootstrap] = useState<{ hasSuperAdmin: boolean; canClaimBootstrap: boolean } | null>(null);
   const [passcode, setPasscode] = useState('');
@@ -77,12 +87,15 @@ export function AdminPanel({
   // Settings & Gift forms
   const [categoriesText, setCategoriesText] = useState('');
   const [creatorShare, setCreatorShare] = useState('70');
+  const [maxDurationSecInput, setMaxDurationSecInput] = useState('600');
   const [annTitle, setAnnTitle] = useState('');
   const [annBody, setAnnBody] = useState('');
   const [giftName, setGiftName] = useState('');
   const [giftIcon, setGiftIcon] = useState('💎');
   const [giftCost, setGiftCost] = useState('100');
   const [scanningReportId, setScanningReportId] = useState<string | null>(null);
+  const [storageHealth, setStorageHealth] = useState<StorageHealthSummary | null>(null);
+  const [creatingBackup, setCreatingBackup] = useState(false);
 
   const isStaff = Boolean(currentUser && ['super_admin', 'admin', 'moderator'].includes(currentUser.role));
 
@@ -106,6 +119,13 @@ export function AdminPanel({
         setAuditLogs(res.auditLogs);
         setCategoriesText(res.settings.categories.join(', '));
         setCreatorShare(String(res.settings.creatorSharePercent));
+        setMaxDurationSecInput(String(res.settings.maxVideoDurationSec ?? 600));
+        if (['super_admin', 'admin'].includes(currentUser.role)) {
+          api
+            .getAdminStorageHealth()
+            .then((s) => setStorageHealth(s.health))
+            .catch(() => {});
+        }
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to load admin panel.');
@@ -244,6 +264,7 @@ export function AdminPanel({
               { id: 'reports', label: `Moderation (${stats.openReports})`, icon: Flag },
               { id: 'finance', label: 'Coins, Gifts & Payouts', icon: Coins },
               { id: 'settings', label: 'Platform Settings', icon: Settings },
+              { id: 'storage', label: 'Storage & Backups', icon: HardDrive },
               { id: 'audit', label: 'Security Audit Logs', icon: ScrollText },
             ].map((t) => {
               const Icon = t.icon;
@@ -603,6 +624,7 @@ export function AdminPanel({
                       .map((s) => s.trim())
                       .filter(Boolean),
                     creatorSharePercent: Number(creatorShare),
+                    maxVideoDurationSec: Number(maxDurationSecInput),
                     newAnnouncement: annTitle.trim() ? { title: annTitle.trim(), body: annBody.trim() } : undefined,
                   });
                   setAnnTitle('');
@@ -626,18 +648,33 @@ export function AdminPanel({
                   className="w-full h-10 rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] px-3 text-sm"
                 />
               </div>
-              <div>
-                <label className="block text-xs font-semibold text-[var(--text-muted)] mb-1">
-                  Creator Gift Revenue Share (%)
-                </label>
-                <input
-                  type="number"
-                  min={10}
-                  max={95}
-                  value={creatorShare}
-                  onChange={(e) => setCreatorShare(e.target.value)}
-                  className="w-32 h-10 rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] px-3 text-sm"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-[var(--text-muted)] mb-1">
+                    Creator Gift Revenue Share (%)
+                  </label>
+                  <input
+                    type="number"
+                    min={10}
+                    max={95}
+                    value={creatorShare}
+                    onChange={(e) => setCreatorShare(e.target.value)}
+                    className="w-full h-10 rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] px-3 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[var(--text-muted)] mb-1">
+                    Max Video Duration (seconds: 15–3600)
+                  </label>
+                  <input
+                    type="number"
+                    min={15}
+                    max={3600}
+                    value={maxDurationSecInput}
+                    onChange={(e) => setMaxDurationSecInput(e.target.value)}
+                    className="w-full h-10 rounded-xl bg-[var(--surface-2)] border border-[var(--border-subtle)] px-3 text-sm"
+                  />
+                </div>
               </div>
               <div className="border-t border-[var(--border-subtle)] pt-4 space-y-2.5">
                 <p className="text-xs font-bold">Publish Platform Announcement / Sponsored Notice</p>
@@ -660,6 +697,124 @@ export function AdminPanel({
                 Save Platform Settings
               </button>
             </form>
+          )}
+
+          {/* Permanent Storage Health & Database Backups */}
+          {tab === 'storage' && (
+            <div className="space-y-5 max-w-4xl">
+              {!storageHealth ? (
+                <div className="rounded-2xl bg-[var(--surface-1)] border border-[var(--border-subtle)] p-6 text-xs text-[var(--text-muted)]">
+                  Storage &amp; backup diagnostics require Admin or Super Admin access.
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div className="rounded-2xl bg-[var(--surface-1)] border border-[var(--border-subtle)] p-4">
+                      <p className="text-[11px] text-[var(--text-muted)]">Storage Mode</p>
+                      <p className="text-sm font-bold mt-1">
+                        {storageHealth.externalDataRootConfigured
+                          ? 'External Persistent'
+                          : 'App Directory'}
+                      </p>
+                    </div>
+                    <div className="rounded-2xl bg-[var(--surface-1)] border border-[var(--border-subtle)] p-4">
+                      <p className="text-[11px] text-[var(--text-muted)]">Database Size</p>
+                      <p className="text-sm font-bold tabular-nums mt-1">
+                        {(storageHealth.dbSizeBytes / 1024).toFixed(1)} KB (v{storageHealth.schemaVersion})
+                      </p>
+                    </div>
+                    <div className="rounded-2xl bg-[var(--surface-1)] border border-[var(--border-subtle)] p-4">
+                      <p className="text-[11px] text-[var(--text-muted)]">Videos on Disk</p>
+                      <p className="text-sm font-bold tabular-nums mt-1">
+                        {storageHealth.mediaStats.videos.files} files (
+                        {(storageHealth.mediaStats.videos.bytes / (1024 * 1024)).toFixed(1)} MB)
+                      </p>
+                    </div>
+                    <div className="rounded-2xl bg-[var(--surface-1)] border border-[var(--border-subtle)] p-4">
+                      <p className="text-[11px] text-[var(--text-muted)]">Media Integrity</p>
+                      <p
+                        className={`text-sm font-bold mt-1 ${
+                          storageHealth.missingMediaCount === 0
+                            ? 'text-emerald-500'
+                            : 'text-rose-500'
+                        }`}
+                      >
+                        {storageHealth.missingMediaCount === 0
+                          ? 'All files verified'
+                          : `${storageHealth.missingMediaCount} missing`}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl bg-[var(--surface-1)] border border-[var(--border-subtle)] p-5 space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-sm font-bold flex items-center gap-2">
+                          <Database className="w-4 h-4 text-[#fe2c55]" />
+                          Database Backups ({storageHealth.backupsCount})
+                        </h2>
+                        <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                          Automatic rolling backups are created safely on disk. You can also take a manual snapshot before deployments.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={creatingBackup}
+                        onClick={async () => {
+                          setCreatingBackup(true);
+                          try {
+                            const res = await api.createAdminBackup();
+                            setStorageHealth((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    backupsCount: res.backups.length,
+                                    latestBackupAt: res.backup.createdAt,
+                                    backups: res.backups.slice(0, 10),
+                                  }
+                                : prev
+                            );
+                            onNotify(`Backup created: ${res.backup.filename}`);
+                          } catch (err) {
+                            onNotify(err instanceof Error ? err.message : 'Backup failed.');
+                          } finally {
+                            setCreatingBackup(false);
+                          }
+                        }}
+                        className="h-10 px-4 rounded-xl bg-[#fe2c55] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                      >
+                        {creatingBackup ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Save className="w-3.5 h-3.5" />
+                        )}
+                        Create Backup Now
+                      </button>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      {storageHealth.backups.length === 0 ? (
+                        <p className="text-xs text-[var(--text-muted)] py-4 text-center">
+                          No backups created yet. Click Create Backup Now to save your first snapshot.
+                        </p>
+                      ) : (
+                        storageHealth.backups.map((b) => (
+                          <div
+                            key={b.filename}
+                            className="px-3 py-2 rounded-xl bg-[var(--surface-2)]/60 flex items-center justify-between text-xs"
+                          >
+                            <span className="font-mono text-[11px] truncate">{b.filename}</span>
+                            <span className="text-[var(--text-muted)] tabular-nums shrink-0 ml-3">
+                              {(b.sizeBytes / 1024).toFixed(1)} KB · {formatRelativeTime(b.createdAt)}
+                            </span>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
           )}
 
           {/* Security Audit Logs */}

@@ -89,6 +89,10 @@ export default function App() {
 
   const [feedVideos, setFeedVideos] = useState<VideoItem[]>([]);
   const [feedLoading, setFeedLoading] = useState(true);
+  const [feedCursor, setFeedCursor] = useState<string | null>(null);
+  const [feedHasMore, setFeedHasMore] = useState(false);
+  const [feedLoadingMore, setFeedLoadingMore] = useState(false);
+  const [maxVideoDurationSec, setMaxVideoDurationSec] = useState<number>(600);
   const [muted, setMuted] = useState(true);
   const [commentsVideo, setCommentsVideo] = useState<VideoItem | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -100,12 +104,25 @@ export default function App() {
     }, 3400);
   }, []);
 
+  const syncUrlPath = useCallback((nextPath: string) => {
+    try {
+      if (window.location.pathname !== nextPath || window.location.search) {
+        window.history.replaceState(null, '', nextPath);
+      }
+    } catch {
+      // ignore history errors in sandboxed frames
+    }
+  }, []);
+
   const navigateTo = useCallback(
     (next: AppView) => {
       setPrevView(view);
       setView(next);
+      if (next === 'foryou' || next === 'following' || next === 'friends') {
+        syncUrlPath('/');
+      }
     },
-    [view]
+    [view, syncUrlPath]
   );
 
   // Apply dark / light theme class on html root
@@ -129,14 +146,26 @@ export default function App() {
     }
   }, [dataSaver]);
 
-  // Boot session + announcements + shared profile URL param (?u=username)
-  useEffect(() => {
+  // Parse permanent shareable URLs (/v/:id, /@:username, ?v=, ?u=) on boot & popstate
+  const resolveUrlTarget = useCallback(() => {
+    const pathname = window.location.pathname || '/';
     const params = new URLSearchParams(window.location.search);
-    const sharedUser = params.get('u');
+
+    const profilePathMatch = pathname.match(/^\/@([a-z0-9._-]+)\/?$/i);
+    const sharedUser = profilePathMatch ? profilePathMatch[1] : params.get('u');
     if (sharedUser) {
       setProfileUsername(sharedUser.replace(/^@/, ''));
       setView('profile');
+      return { videoId: null as string | null, username: sharedUser.replace(/^@/, '') };
     }
+
+    const videoPathMatch = pathname.match(/^\/v\/([a-z0-9_-]+)\/?$/i);
+    const sharedVideoId = videoPathMatch ? videoPathMatch[1] : params.get('v');
+    return { videoId: sharedVideoId || null, username: null as string | null };
+  }, []);
+
+  useEffect(() => {
+    resolveUrlTarget();
 
     api
       .getMe()
@@ -151,9 +180,21 @@ export default function App() {
       .getHealth()
       .then((res) => {
         if (res.announcements) setAnnouncements(res.announcements);
+        if (typeof res.maxVideoDurationSec === 'number' && res.maxVideoDurationSec >= 15) {
+          setMaxVideoDurationSec(res.maxVideoDurationSec);
+        }
       })
       .catch(() => {});
-  }, []);
+
+    const onPopState = () => {
+      const target = resolveUrlTarget();
+      if (target.videoId) {
+        setView('foryou');
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [resolveUrlTarget]);
 
   // Check if user is staff or if first-run admin bootstrap is still open
   useEffect(() => {
@@ -226,10 +267,13 @@ export default function App() {
   const refreshFeed = useCallback(async (tab: 'foryou' | 'following') => {
     setFeedLoading(true);
     try {
+      const videoPathMatch = window.location.pathname.match(/^\/v\/([a-z0-9_-]+)\/?$/i);
       const params = new URLSearchParams(window.location.search);
-      const sharedId = params.get('v');
-      const res = await api.getVideos({ tab });
+      const sharedId = videoPathMatch ? videoPathMatch[1] : params.get('v');
+      const res = await api.getVideos({ tab, limit: 24 });
       let list = res.videos;
+      setFeedCursor(res.nextCursor || null);
+      setFeedHasMore(Boolean(res.hasMore));
       if (sharedId && tab === 'foryou') {
         const idx = list.findIndex((v) => v.id === sharedId);
         if (idx > 0) {
@@ -237,20 +281,54 @@ export default function App() {
           list = [target, ...list];
         } else if (idx < 0) {
           try {
-            const single = await api.getVideoById(sharedId);
-            if (single.video) list = [single.video, ...list];
+            const [single, related] = await Promise.all([
+              api.getVideoById(sharedId),
+              api.getRelatedVideos(sharedId).catch(() => ({ ok: true as const, videos: [] })),
+            ]);
+            if (single.video) {
+              const seen = new Set([single.video.id]);
+              const merged = [single.video];
+              for (const rv of [...related.videos, ...list]) {
+                if (!seen.has(rv.id)) {
+                  seen.add(rv.id);
+                  merged.push(rv);
+                }
+              }
+              list = merged;
+            }
           } catch {
-            // ignore
+            // video may be private or removed
           }
         }
       }
       setFeedVideos(list);
     } catch {
       setFeedVideos([]);
+      setFeedCursor(null);
+      setFeedHasMore(false);
     } finally {
       setFeedLoading(false);
     }
   }, []);
+
+  const loadMoreFeed = useCallback(async () => {
+    if (feedLoadingMore || !feedHasMore || !feedCursor) return;
+    const tab = view === 'following' || view === 'friends' ? 'following' : 'foryou';
+    setFeedLoadingMore(true);
+    try {
+      const res = await api.getVideos({ tab, cursor: feedCursor, limit: 24 });
+      setFeedVideos((prev) => {
+        const seen = new Set(prev.map((v) => v.id));
+        return [...prev, ...res.videos.filter((v) => !seen.has(v.id))];
+      });
+      setFeedCursor(res.nextCursor || null);
+      setFeedHasMore(Boolean(res.hasMore));
+    } catch {
+      // ignore transient pagination failure
+    } finally {
+      setFeedLoadingMore(false);
+    }
+  }, [feedLoadingMore, feedHasMore, feedCursor, view]);
 
   useEffect(() => {
     if (view === 'foryou') {
@@ -304,6 +382,7 @@ export default function App() {
 
   const openProfile = (username: string) => {
     setProfileUsername(username);
+    syncUrlPath(`/@${encodeURIComponent(username)}`);
     navigateTo('profile');
   };
 
@@ -315,14 +394,29 @@ export default function App() {
   const openVideoInFeed = (target: VideoItem, sourceList: VideoItem[]) => {
     const rest = sourceList.filter((v) => v.id !== target.id);
     setFeedVideos([target, ...rest]);
+    syncUrlPath(`/v/${encodeURIComponent(target.id)}`);
     setView('foryou');
   };
 
   const openVideoById = async (videoId: string) => {
     try {
-      const res = await api.getVideoById(videoId);
+      const [res, related] = await Promise.all([
+        api.getVideoById(videoId),
+        api.getRelatedVideos(videoId).catch(() => ({ ok: true as const, videos: [] })),
+      ]);
       if (res.video) {
-        setFeedVideos((prev) => [res.video, ...prev.filter((v) => v.id !== res.video.id)]);
+        setFeedVideos((prev) => {
+          const seen = new Set([res.video.id]);
+          const merged = [res.video];
+          for (const rv of [...related.videos, ...prev]) {
+            if (!seen.has(rv.id)) {
+              seen.add(rv.id);
+              merged.push(rv);
+            }
+          }
+          return merged;
+        });
+        syncUrlPath(`/v/${encodeURIComponent(res.video.id)}`);
         setView('foryou');
       }
     } catch {
@@ -484,6 +578,9 @@ export default function App() {
           <VideoFeed
             videos={feedVideos}
             loading={feedLoading}
+            hasMore={feedHasMore}
+            loadingMore={feedLoadingMore}
+            onLoadMore={() => void loadMoreFeed()}
             feedMode={view}
             currentUser={currentUser}
             muted={muted}
@@ -568,6 +665,7 @@ export default function App() {
         {view === 'upload' && (
           <UploadStudio
             currentUser={currentUser}
+            maxDurationSec={maxVideoDurationSec}
             remixSource={remixSource}
             onClearRemixSource={() => setRemixSource(null)}
             onClose={() => setView(prevView === 'upload' ? 'foryou' : prevView)}
@@ -575,9 +673,10 @@ export default function App() {
             onUploaded={(newVideo) => {
               setRemixSource(null);
               if (newVideo.status === 'published') {
-                setFeedVideos((prev) => [newVideo, ...prev]);
+                setFeedVideos((prev) => [newVideo, ...prev.filter((v) => v.id !== newVideo.id)]);
+                syncUrlPath(`/v/${encodeURIComponent(newVideo.id)}`);
                 setView('foryou');
-                showToast('Your video is now live.');
+                showToast('Your video is now live worldwide.');
               } else {
                 setProfileUsername(currentUser?.username || null);
                 setView('profile');

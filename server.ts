@@ -32,10 +32,12 @@ import {
   CHUNKS_DIR,
   COVERS_DIR,
   DEFAULT_USER_PREFERENCES,
+  IS_EXTERNAL_DATA_ROOT,
   MESSAGES_DIR,
   POSTERS_DIR,
   STORIES_DIR,
   VIDEOS_DIR,
+  VOICEOVERS_DIR,
   appendAuditLog,
   ensureStorageDirectories,
   extractHashtags,
@@ -47,6 +49,8 @@ import {
   safeDeleteMediaFile,
   saveDb,
   toPublicUser,
+  verifyImageMagicBytes,
+  verifyVideoMagicBytes,
 } from './server/storage.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -262,6 +266,8 @@ async function startServer() {
       videosCount: db.videos.filter((v) => isVideoPublishedNow(v)).length,
       liveRoomsCount: db.liveRooms.filter((r) => r.status === 'live').length,
       maxVideoMb: MAX_VIDEO_MB,
+      maxVideoDurationSec: db.settings.maxVideoDurationSec || 600,
+      externalStorageActive: IS_EXTERNAL_DATA_ROOT,
       categories: db.settings.categories,
       announcements: db.settings.announcements.filter((a) => a.active).slice(0, 3),
     });
@@ -1177,12 +1183,18 @@ async function startServer() {
     });
   });
 
-  // ── Videos Feed, Upload, Drafts, Schedule, Duet/Stitch, Repost, Download ─
+  // ── Videos Feed, Upload, Drafts, Schedule, Edit, Duet/Stitch, Repost, Download ─
   app.get('/api/videos', (req: AuthenticatedRequest, res: Response) => {
     const tab = String(req.query.tab || 'foryou').toLowerCase();
     const tag = String(req.query.tag || '').trim().toLowerCase().replace(/^#+/, '');
     const category = String(req.query.category || '').trim();
+    const sound = String(req.query.sound || '').trim().toLowerCase();
+    const country = String(req.query.country || '').trim().toLowerCase();
+    const language = String(req.query.language || '').trim().toLowerCase();
     const q = String(req.query.q || '').trim().toLowerCase();
+    const limit = Math.max(1, Math.min(60, Number.parseInt(String(req.query.limit || '30'), 10) || 30));
+    const offset = Math.max(0, Number.parseInt(String(req.query.cursor || '0'), 10) || 0);
+
     const db = loadDb();
     const viewerId = req.authUser?.id || null;
     const onlineIds = realtimeHub.getOnlineUserIds();
@@ -1201,30 +1213,91 @@ async function startServer() {
       }
       if (tag && !v.hashtags.includes(tag)) return false;
       if (category && category !== 'All' && v.category.toLowerCase() !== category.toLowerCase()) return false;
+      if (sound && !v.soundTitle.toLowerCase().includes(sound)) return false;
+      if (country && country !== 'all' && (v.country || '').toLowerCase() !== country) return false;
+      if (language && language !== 'all' && (v.language || '').toLowerCase() !== language) return false;
       if (q) {
         const author = db.users.find((u) => u.id === v.authorId);
-        const hay = `${v.caption} ${v.soundTitle} ${v.category} ${v.hashtags.join(' ')} ${author?.username || ''} ${author?.displayName || ''}`.toLowerCase();
+        const hay = `${v.id} ${v.caption} ${v.soundTitle} ${v.category} ${v.hashtags.join(' ')} ${author?.username || ''} ${author?.displayName || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
 
-    if (tab === 'explore') {
+    if (tab === 'explore' || tab === 'trending') {
       list = list.sort((a, b) => {
-        const scoreA = db.likes.filter((l) => l.videoId === a.id).length * 3 + a.viewsCount + a.createdAt / 1e10;
-        const scoreB = db.likes.filter((l) => l.videoId === b.id).length * 3 + b.viewsCount + b.createdAt / 1e10;
+        const likesA = db.likes.filter((l) => l.videoId === a.id).length;
+        const likesB = db.likes.filter((l) => l.videoId === b.id).length;
+        const scoreA = likesA * 4 + a.sharesCount * 3 + a.viewsCount + a.createdAt / 1e10;
+        const scoreB = likesB * 4 + b.sharesCount * 3 + b.viewsCount + b.createdAt / 1e10;
         return scoreB - scoreA;
       });
+    } else if (tab === 'latest') {
+      list = list.sort((a, b) => b.createdAt - a.createdAt);
     } else {
       list = list.sort((a, b) => b.createdAt - a.createdAt);
     }
 
-    const hydrated = list
-      .slice(0, 60)
+    const totalCount = list.length;
+    const pageSlice = list.slice(offset, offset + limit);
+    const hydrated = pageSlice
       .map((v) => hydrateVideo(db, v, viewerId, onlineIds))
       .filter(Boolean);
+    const nextOffset = offset + pageSlice.length;
+    const hasMore = nextOffset < totalCount;
 
-    res.json({ ok: true, videos: hydrated });
+    res.json({
+      ok: true,
+      videos: hydrated,
+      totalCount,
+      hasMore,
+      nextCursor: hasMore ? String(nextOffset) : null,
+    });
+  });
+
+  app.get('/api/videos/mine', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const uid = req.authUser!.id;
+    const onlineIds = realtimeHub.getOnlineUserIds();
+    const statusFilter = String(req.query.status || 'all').toLowerCase();
+    const videos = db.videos
+      .filter((v) => {
+        if (v.authorId !== uid) return false;
+        if (statusFilter === 'all') return v.status !== 'removed';
+        return v.status === statusFilter;
+      })
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map((v) => hydrateVideo(db, v, uid, onlineIds))
+      .filter(Boolean);
+    res.json({ ok: true, videos });
+  });
+
+  app.get('/api/videos/:id/related', (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const target = db.videos.find((v) => v.id === req.params.id);
+    if (!target) {
+      res.json({ ok: true, videos: [] });
+      return;
+    }
+    const viewerId = req.authUser?.id || null;
+    const onlineIds = realtimeHub.getOnlineUserIds();
+    const tagSet = new Set(target.hashtags);
+    const related = db.videos
+      .filter((v) => v.id !== target.id && canViewVideo(db, v, viewerId))
+      .map((v) => {
+        let score = 0;
+        if (v.category === target.category) score += 3;
+        if (v.authorId === target.authorId) score += 2;
+        for (const h of v.hashtags) {
+          if (tagSet.has(h)) score += 4;
+        }
+        return { v, score };
+      })
+      .sort((a, b) => b.score - a.score || b.v.createdAt - a.v.createdAt)
+      .slice(0, 12)
+      .map((item) => hydrateVideo(db, item.v, viewerId, onlineIds))
+      .filter(Boolean);
+    res.json({ ok: true, videos: related });
   });
 
   app.get('/api/videos/:id', (req: AuthenticatedRequest, res: Response) => {
@@ -1240,6 +1313,191 @@ async function startServer() {
       return;
     }
     res.json({ ok: true, video: hydrateVideo(db, video, viewerId, realtimeHub.getOnlineUserIds()) });
+  });
+
+  app.patch('/api/videos/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const video = db.videos.find((v) => v.id === req.params.id);
+    if (!video) {
+      res.status(404).json({ ok: false, error: 'Video not found.' });
+      return;
+    }
+    if (video.authorId !== req.authUser!.id) {
+      res.status(403).json({ ok: false, error: 'You can only edit your own videos.' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (typeof body.caption === 'string') {
+      video.caption = body.caption.trim().slice(0, 500);
+      video.hashtags = extractHashtags(video.caption);
+    }
+    if (typeof body.soundTitle === 'string' && body.soundTitle.trim()) {
+      video.soundTitle = body.soundTitle.trim().slice(0, 90);
+    }
+    if (typeof body.category === 'string' && body.category.trim()) {
+      video.category = body.category.trim().slice(0, 32);
+    }
+    if (body.visibility === 'public' || body.visibility === 'followers' || body.visibility === 'private') {
+      video.visibility = body.visibility;
+    }
+    if (body.status === 'published' || body.status === 'draft') {
+      video.status = body.status;
+      if (body.status === 'published') video.scheduledAt = null;
+    }
+    if (typeof body.allowComments === 'boolean') video.allowComments = body.allowComments;
+    if (typeof body.allowDuet === 'boolean') video.allowDuet = body.allowDuet;
+    if (typeof body.allowStitch === 'boolean') video.allowStitch = body.allowStitch;
+    if (typeof body.allowDownload === 'boolean') video.allowDownload = body.allowDownload;
+    if (typeof body.overlayText === 'string') video.overlayText = body.overlayText.trim().slice(0, 140);
+    if (typeof body.subtitles === 'string') video.subtitles = body.subtitles.trim().slice(0, 1000);
+    if (typeof body.filterPreset === 'string') video.filterPreset = body.filterPreset.slice(0, 24);
+    if (typeof body.country === 'string') video.country = body.country.trim().slice(0, 32);
+    if (typeof body.language === 'string') video.language = body.language.trim().slice(0, 16);
+    video.updatedAt = Date.now();
+
+    appendAuditLog(db, {
+      actorId: req.authUser!.id,
+      action: 'video_updated',
+      targetType: 'video',
+      targetId: video.id,
+      details: `visibility=${video.visibility} status=${video.status}`,
+      ip: getClientIp(req),
+    });
+    saveDb(db);
+    res.json({ ok: true, video: hydrateVideo(db, video, req.authUser!.id, realtimeHub.getOnlineUserIds()) });
+  });
+
+  // ── Sound Library (Real Public Creator Audio + Saved & Recent Sounds) ─────
+  app.get('/api/sounds', (req: AuthenticatedRequest, res: Response) => {
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const db = loadDb();
+    const viewerId = req.authUser?.id || null;
+    const viewer = viewerId ? db.users.find((u) => u.id === viewerId) : null;
+    const savedSet = new Set(viewer?.savedSounds || []);
+    const recentList = viewer?.recentSounds || [];
+
+    const soundMap = new Map<
+      string,
+      {
+        title: string;
+        videosCount: number;
+        totalLikes: number;
+        sampleVideoId: string;
+        sampleVideoUrl: string;
+        samplePosterUrl: string | null;
+        creatorUsername: string;
+        creatorDisplayName: string;
+        durationSec: number;
+        isSaved: boolean;
+        isRecent: boolean;
+      }
+    >();
+
+    for (const v of db.videos) {
+      if (v.visibility !== 'public' || !isVideoPublishedNow(v) || !v.allowDuet) continue;
+      const title = (v.soundTitle || '').trim();
+      if (!title) continue;
+      if (q && !title.toLowerCase().includes(q)) continue;
+      const author = db.users.find((u) => u.id === v.authorId && u.status === 'active');
+      if (!author) continue;
+      const likes = db.likes.filter((l) => l.videoId === v.id).length;
+      const existing = soundMap.get(title);
+      if (existing) {
+        existing.videosCount += 1;
+        existing.totalLikes += likes;
+      } else {
+        soundMap.set(title, {
+          title,
+          videosCount: 1,
+          totalLikes: likes,
+          sampleVideoId: v.id,
+          sampleVideoUrl: `/api/media/videos/${encodeURIComponent(v.videoFilename)}`,
+          samplePosterUrl: v.posterFilename
+            ? `/api/media/posters/${encodeURIComponent(v.posterFilename)}`
+            : null,
+          creatorUsername: author.username,
+          creatorDisplayName: author.displayName,
+          durationSec: v.durationSec || 0,
+          isSaved: savedSet.has(title),
+          isRecent: recentList.includes(title),
+        });
+      }
+    }
+
+    const all = Array.from(soundMap.values()).sort(
+      (a, b) => b.videosCount * 3 + b.totalLikes - (a.videosCount * 3 + a.totalLikes)
+    );
+    const saved = Array.from(savedSet).map((title) => {
+      const found = soundMap.get(title);
+      return (
+        found || {
+          title,
+          videosCount: 0,
+          totalLikes: 0,
+          sampleVideoId: '',
+          sampleVideoUrl: '',
+          samplePosterUrl: null,
+          creatorUsername: '',
+          creatorDisplayName: 'Original audio',
+          durationSec: 0,
+          isSaved: true,
+          isRecent: recentList.includes(title),
+        }
+      );
+    });
+    const recent = recentList.map((title) => {
+      const found = soundMap.get(title);
+      return (
+        found || {
+          title,
+          videosCount: 0,
+          totalLikes: 0,
+          sampleVideoId: '',
+          sampleVideoUrl: '',
+          samplePosterUrl: null,
+          creatorUsername: '',
+          creatorDisplayName: 'Original audio',
+          durationSec: 0,
+          isSaved: savedSet.has(title),
+          isRecent: true,
+        }
+      );
+    });
+
+    res.json({
+      ok: true,
+      trending: all.slice(0, 30),
+      recommended: all.slice(0, 15),
+      saved,
+      recent,
+    });
+  });
+
+  app.post('/api/sounds/save', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const title = String(req.body?.title || '').trim().slice(0, 90);
+    if (!title) {
+      res.status(400).json({ ok: false, error: 'Sound title is required.' });
+      return;
+    }
+    const db = loadDb();
+    const user = db.users.find((u) => u.id === req.authUser!.id);
+    if (!user) {
+      res.status(404).json({ ok: false, error: 'User not found.' });
+      return;
+    }
+    const list = Array.isArray(user.savedSounds) ? [...user.savedSounds] : [];
+    const idx = list.indexOf(title);
+    let saved = false;
+    if (idx >= 0) {
+      list.splice(idx, 1);
+      saved = false;
+    } else {
+      list.unshift(title);
+      saved = true;
+    }
+    user.savedSounds = list.slice(0, 100);
+    saveDb(db);
+    res.json({ ok: true, saved, savedSounds: user.savedSounds });
   });
 
   // ── Resumable Chunked Video Upload (cPanel / 5G Safe: ~1.5 MB per request) ──
@@ -1374,16 +1632,40 @@ async function startServer() {
     }
   );
 
+  const completeUploadMulter = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 12 * 1024 * 1024, files: 2 },
+  });
+
   app.post(
     '/api/videos/upload/complete',
     requireAuth,
     rateLimitMiddleware('video_upload_complete', 20),
     (req: AuthenticatedRequest, res: Response) => {
-      chunkMulter.single('poster')(req, res, async (err) => {
+      completeUploadMulter.fields([
+        { name: 'poster', maxCount: 1 },
+        { name: 'voiceover', maxCount: 1 },
+      ])(req, res, async (err) => {
         if (err) {
-          res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Invalid poster.' });
+          res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Invalid upload attachment.' });
           return;
         }
+        const dbPre = loadDb();
+        const idempotencyKey = String(req.body?.idempotencyKey || '').trim().slice(0, 80) || null;
+        if (idempotencyKey) {
+          const existing = dbPre.videos.find(
+            (v) => v.authorId === req.authUser!.id && v.idempotencyKey === idempotencyKey
+          );
+          if (existing) {
+            res.status(200).json({
+              ok: true,
+              deduplicated: true,
+              video: hydrateVideo(dbPre, existing, req.authUser!.id, realtimeHub.getOnlineUserIds()),
+            });
+            return;
+          }
+        }
+
         const uploadId = String(req.body?.uploadId || '').trim();
         if (!SAFE_UPLOAD_ID_RE.test(uploadId)) {
           res.status(400).json({ ok: false, error: 'Invalid upload session ID.' });
@@ -1405,6 +1687,16 @@ async function startServer() {
             res.status(400).json({ ok: false, error: `Missing chunk ${i + 1} of ${sess.totalChunks}.` });
             return;
           }
+        }
+
+        const maxDur = dbPre.settings.maxVideoDurationSec || 600;
+        const durationSec = Math.max(0, Math.round(Number(req.body?.durationSec || 0)));
+        if (durationSec > maxDur + 5) {
+          res.status(400).json({
+            ok: false,
+            error: `Video duration exceeds the platform limit of ${Math.round(maxDur / 60)} minutes.`,
+          });
+          return;
         }
 
         ensureStorageDirectories();
@@ -1447,41 +1739,108 @@ async function startServer() {
           return;
         }
 
+        // Verify real video file signature (magic bytes) to block spoofed files
+        if (!verifyVideoMagicBytes(finalVideoPath)) {
+          safeDeleteMediaFile(VIDEOS_DIR, videoFilename);
+          fs.rmSync(sessionDir, { recursive: true, force: true });
+          chunkUploadSessions.delete(uploadId);
+          res.status(400).json({
+            ok: false,
+            error: 'Uploaded file failed video signature verification. Please upload a valid MP4, WebM, or MOV video.',
+          });
+          return;
+        }
+
         fs.rmSync(sessionDir, { recursive: true, force: true });
         chunkUploadSessions.delete(uploadId);
 
+        const files = (req.files || {}) as {
+          poster?: Express.Multer.File[];
+          voiceover?: Express.Multer.File[];
+        };
+        const posterFile = files.poster?.[0];
+        const voiceoverFile = files.voiceover?.[0];
+
         let posterFilename: string | null = null;
-        if (req.file && req.file.buffer && ALLOWED_IMAGE_MIMES[req.file.mimetype]) {
-          const pExt = ALLOWED_IMAGE_MIMES[req.file.mimetype];
+        if (
+          posterFile &&
+          posterFile.buffer &&
+          ALLOWED_IMAGE_MIMES[posterFile.mimetype] &&
+          verifyImageMagicBytes(posterFile.buffer)
+        ) {
+          const pExt = ALLOWED_IMAGE_MIMES[posterFile.mimetype];
           posterFilename = `pst_${Date.now().toString(36)}_${crypto.randomBytes(8).toString('hex')}${pExt}`;
           const posterPath = path.resolve(POSTERS_DIR, posterFilename);
           if (posterPath.startsWith(POSTERS_DIR + path.sep)) {
-            fs.writeFileSync(posterPath, req.file.buffer);
+            fs.writeFileSync(posterPath, posterFile.buffer);
           } else {
             posterFilename = null;
           }
         }
 
+        let voiceOverFilename: string | null = null;
+        if (
+          voiceoverFile &&
+          voiceoverFile.buffer &&
+          voiceoverFile.buffer.length > 0 &&
+          voiceoverFile.mimetype.startsWith('audio/')
+        ) {
+          const voExt = voiceoverFile.mimetype.includes('ogg')
+            ? '.ogg'
+            : voiceoverFile.mimetype.includes('mp4') || voiceoverFile.mimetype.includes('m4a')
+            ? '.m4a'
+            : '.webm';
+          voiceOverFilename = `vo_${Date.now().toString(36)}_${crypto.randomBytes(8).toString('hex')}${voExt}`;
+          const voPath = path.resolve(VOICEOVERS_DIR, voiceOverFilename);
+          if (voPath.startsWith(VOICEOVERS_DIR + path.sep)) {
+            fs.writeFileSync(voPath, voiceoverFile.buffer);
+          } else {
+            voiceOverFilename = null;
+          }
+        }
+
         const caption = String(req.body?.caption || '').trim().slice(0, 500);
         const soundTitle =
-          String(req.body?.soundTitle || '').trim().slice(0, 80) ||
+          String(req.body?.soundTitle || '').trim().slice(0, 90) ||
           `Original sound - @${req.authUser!.username}`;
         const category = String(req.body?.category || 'General').trim().slice(0, 32);
         const visibility =
           req.body?.visibility === 'followers' || req.body?.visibility === 'private'
             ? req.body.visibility
             : 'public';
-        const saveAsDraft = req.body?.saveAsDraft === 'true' || req.body?.saveAsDraft === true;
+        const saveAsDraft =
+          req.body?.saveAsDraft === 'true' ||
+          req.body?.saveAsDraft === true ||
+          req.body?.status === 'draft';
         const scheduledAtRaw = req.body?.scheduledAt ? Number(req.body.scheduledAt) : null;
         const scheduledAt = scheduledAtRaw && scheduledAtRaw > Date.now() ? scheduledAtRaw : null;
         const status = saveAsDraft ? 'draft' : scheduledAt ? 'scheduled' : 'published';
 
-        const durationSec = Math.max(0, Math.min(3600, Math.round(Number(req.body?.durationSec || 0))));
         const trimStartSec = Math.max(0, Number(req.body?.trimStartSec || 0));
         const trimEndSec = Math.max(0, Number(req.body?.trimEndSec || 0));
         const speedRate = Math.max(0.5, Math.min(2, Number(req.body?.speedRate || 1)));
+        const brightness = Math.max(50, Math.min(180, Number(req.body?.brightness ?? 100)));
+        const contrast = Math.max(50, Math.min(180, Number(req.body?.contrast ?? 100)));
+        const saturation = Math.max(0, Math.min(200, Number(req.body?.saturation ?? 100)));
+        const rotationDeg = [0, 90, 180, 270].includes(Number(req.body?.rotationDeg))
+          ? Number(req.body?.rotationDeg)
+          : 0;
+        const cropAspect =
+          req.body?.cropAspect === '1:1' || req.body?.cropAspect === '4:5' || req.body?.cropAspect === '16:9'
+            ? req.body.cropAspect
+            : '9:16';
+        const textAnimation =
+          req.body?.textAnimation === 'bounce' ||
+          req.body?.textAnimation === 'pulse' ||
+          req.body?.textAnimation === 'slide'
+            ? req.body.textAnimation
+            : 'none';
+        const originalVolume = Math.max(0, Math.min(100, Number(req.body?.originalVolume ?? 100)));
+        const musicVolume = Math.max(0, Math.min(100, Number(req.body?.musicVolume ?? 60)));
+        const soundStartSec = Math.max(0, Number(req.body?.soundStartSec || 0));
 
         const db = loadDb();
+        const now = Date.now();
         const record = {
           id: generateId('vid'),
           authorId: req.authUser!.id,
@@ -1505,27 +1864,84 @@ async function startServer() {
           stitchOfVideoId: req.body?.stitchOfVideoId ? String(req.body.stitchOfVideoId).slice(0, 80) : null,
           filterPreset: String(req.body?.filterPreset || 'normal').slice(0, 24),
           speedRate,
+          brightness,
+          contrast,
+          saturation,
+          rotationDeg,
+          cropAspect: cropAspect as '9:16' | '1:1' | '4:5' | '16:9',
           overlayText: String(req.body?.overlayText || '').trim().slice(0, 140),
+          textAnimation: textAnimation as 'none' | 'bounce' | 'pulse' | 'slide',
+          stickerOverlay: String(req.body?.stickerOverlay || '').trim().slice(0, 16),
           subtitles: String(req.body?.subtitles || '').trim().slice(0, 1000),
           trimStartSec,
           trimEndSec,
+          originalVolume,
+          musicVolume,
+          voiceOverFilename,
+          soundStartSec,
+          country: String(req.body?.country || '').trim().slice(0, 32),
+          language: String(req.body?.language || '').trim().slice(0, 16),
+          idempotencyKey,
+          uploadVerifiedAt: now,
+          updatedAt: null,
           isSponsored: req.body?.isSponsored === 'true',
           viewsCount: 0,
           sharesCount: 0,
-          createdAt: Date.now(),
+          createdAt: now,
         };
 
         db.videos.unshift(record);
+        db.uploadRecords.unshift({
+          id: generateId('upl'),
+          userId: req.authUser!.id,
+          videoId: record.id,
+          filename: videoFilename,
+          sizeBytes: assembledBytes,
+          mimeType: sess.mimeType,
+          status: 'verified',
+          createdAt: now,
+        });
+
+        // Track creator's recently used sound
+        const author = db.users.find((u) => u.id === req.authUser!.id);
+        if (author && soundTitle) {
+          author.recentSounds = [
+            soundTitle,
+            ...(author.recentSounds || []).filter((s) => s !== soundTitle),
+          ].slice(0, 30);
+        }
+
         if (status === 'published') {
+          const notifiedSet = new Set<string>([req.authUser!.id]);
           for (const handle of extractMentions(caption)) {
             const mentioned = db.users.find((u) => u.username === handle);
-            if (mentioned && mentioned.id !== req.authUser!.id) {
+            if (mentioned && !notifiedSet.has(mentioned.id)) {
+              notifiedSet.add(mentioned.id);
               pushNotification(db, {
                 recipientId: mentioned.id,
                 actorId: req.authUser!.id,
                 type: 'mention',
                 videoId: record.id,
                 text: caption.slice(0, 100),
+              });
+            }
+          }
+          // Notify eligible followers when a public or followers-visible video is published
+          if (visibility === 'public' || visibility === 'followers') {
+            const followers = db.follows
+              .filter((f) => f.followingId === req.authUser!.id)
+              .slice(0, 200);
+            for (const f of followers) {
+              if (notifiedSet.has(f.followerId)) continue;
+              const followerUser = db.users.find((u) => u.id === f.followerId && u.status === 'active');
+              if (!followerUser || followerUser.preferences?.notifyFollows === false) continue;
+              notifiedSet.add(f.followerId);
+              pushNotification(db, {
+                recipientId: f.followerId,
+                actorId: req.authUser!.id,
+                type: 'follow',
+                videoId: record.id,
+                text: `posted a new video: ${caption.slice(0, 70) || soundTitle}`,
               });
             }
           }
@@ -1689,10 +2105,22 @@ async function startServer() {
     db.reposts = db.reposts.filter((r) => r.videoId !== video.id);
     db.comments = db.comments.filter((c) => c.videoId !== video.id);
     db.notifications = db.notifications.filter((n) => n.videoId !== video.id);
+    for (const ur of db.uploadRecords) {
+      if (ur.videoId === video.id) ur.status = 'deleted';
+    }
+    appendAuditLog(db, {
+      actorId: req.authUser!.id,
+      action: 'video_deleted',
+      targetType: 'video',
+      targetId: video.id,
+      details: video.videoFilename,
+      ip: getClientIp(req),
+    });
     saveDb(db);
 
     safeDeleteMediaFile(VIDEOS_DIR, video.videoFilename);
     safeDeleteMediaFile(POSTERS_DIR, video.posterFilename);
+    safeDeleteMediaFile(VOICEOVERS_DIR, video.voiceOverFilename);
     res.json({ ok: true, deletedId: video.id });
   });
 
@@ -2047,15 +2475,70 @@ async function startServer() {
     });
   });
 
-  app.get('/api/search', (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/search/suggestions', (req: AuthenticatedRequest, res: Response) => {
     const q = String(req.query.q || '').trim().toLowerCase();
+    const db = loadDb();
+    const suggestions: Array<{ type: 'hashtag' | 'user' | 'sound' | 'category'; label: string; query: string }> = [];
+    const seen = new Set<string>();
+
+    for (const cat of db.settings.categories) {
+      if (!q || cat.toLowerCase().includes(q)) {
+        const key = `cat:${cat.toLowerCase()}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          suggestions.push({ type: 'category', label: cat, query: cat });
+        }
+      }
+    }
+    const tagCounts = new Map<string, number>();
+    for (const v of db.videos) {
+      if (v.visibility !== 'public' || !isVideoPublishedNow(v)) continue;
+      for (const t of v.hashtags) {
+        if (!q || t.includes(q.replace(/^#+/, ''))) {
+          tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
+        }
+      }
+    }
+    for (const [t] of Array.from(tagCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 8)) {
+      const key = `tag:${t}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        suggestions.push({ type: 'hashtag', label: `#${t}`, query: `#${t}` });
+      }
+    }
+    for (const u of db.users) {
+      if (u.status !== 'active') continue;
+      if (!q || u.username.includes(q.replace(/^@+/, '')) || u.displayName.toLowerCase().includes(q)) {
+        const key = `usr:${u.username}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          suggestions.push({ type: 'user', label: `@${u.username}`, query: u.username });
+          if (suggestions.length >= 16) break;
+        }
+      }
+    }
+    res.json({ ok: true, suggestions: suggestions.slice(0, 12) });
+  });
+
+  app.get('/api/search', (req: AuthenticatedRequest, res: Response) => {
+    const rawQ = String(req.query.q || '').trim();
+    const q = rawQ.toLowerCase();
+    const country = String(req.query.country || '').trim().toLowerCase();
+    const language = String(req.query.language || '').trim().toLowerCase();
+    const category = String(req.query.category || '').trim().toLowerCase();
     const db = loadDb();
     const viewerId = req.authUser?.id || null;
     const onlineIds = realtimeHub.getOnlineUserIds();
     if (!q) {
-      res.json({ ok: true, users: [], videos: [], sounds: [] });
+      res.json({ ok: true, users: [], videos: [], sounds: [], hashtags: [] });
       return;
     }
+
+    // Extract direct video ID when user pastes a full ARATRADERS URL (e.g. https://aratraders.space/v/vid_...)
+    const urlIdMatch = rawQ.match(/\/v\/(vid_[a-z0-9_]+)/i) || rawQ.match(/\b(vid_[a-z0-9_]+)\b/i);
+    const directVideoId = urlIdMatch ? urlIdMatch[1] : null;
+    const cleanHandle = q.replace(/^@+/, '');
+    const cleanTag = q.replace(/^#+/, '');
 
     if (viewerId && q.length >= 2) {
       db.searchHistory = db.searchHistory.filter((s) => !(s.userId === viewerId && s.query === q));
@@ -2068,7 +2551,7 @@ async function startServer() {
       .filter(
         (u) =>
           u.status === 'active' &&
-          (u.username.toLowerCase().includes(q) ||
+          (u.username.toLowerCase().includes(cleanHandle) ||
             u.displayName.toLowerCase().includes(q) ||
             u.bio.toLowerCase().includes(q))
       )
@@ -2078,24 +2561,39 @@ async function startServer() {
     const videos = db.videos
       .filter((v) => {
         if (!canViewVideo(db, v, viewerId)) return false;
+        if (country && country !== 'all' && (v.country || '').toLowerCase() !== country) return false;
+        if (language && language !== 'all' && (v.language || '').toLowerCase() !== language) return false;
+        if (category && category !== 'all' && v.category.toLowerCase() !== category) return false;
+        if (directVideoId && v.id === directVideoId) return true;
         const author = db.users.find((u) => u.id === v.authorId);
-        const hay = `${v.caption} ${v.soundTitle} ${v.category} ${v.hashtags.join(' ')} ${author?.username || ''} ${author?.displayName || ''}`.toLowerCase();
-        return hay.includes(q);
+        const hay = `${v.id} ${v.caption} ${v.soundTitle} ${v.category} ${v.hashtags.join(' ')} ${author?.username || ''} ${author?.displayName || ''}`.toLowerCase();
+        return hay.includes(q) || hay.includes(cleanTag) || hay.includes(cleanHandle);
       })
       .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, 30)
+      .slice(0, 40)
       .map((v) => hydrateVideo(db, v, viewerId, onlineIds))
       .filter(Boolean);
 
     const soundMap = new Map<string, number>();
+    const hashtagMap = new Map<string, number>();
     for (const v of db.videos) {
-      if (v.visibility === 'public' && isVideoPublishedNow(v) && v.soundTitle.toLowerCase().includes(q)) {
+      if (v.visibility !== 'public' || !isVideoPublishedNow(v)) continue;
+      if (v.soundTitle.toLowerCase().includes(q)) {
         soundMap.set(v.soundTitle, (soundMap.get(v.soundTitle) || 0) + 1);
+      }
+      for (const h of v.hashtags) {
+        if (h.includes(cleanTag)) {
+          hashtagMap.set(h, (hashtagMap.get(h) || 0) + 1);
+        }
       }
     }
     const sounds = Array.from(soundMap.entries()).map(([title, videosCount]) => ({ title, videosCount }));
+    const hashtags = Array.from(hashtagMap.entries())
+      .map(([tag, videosCount]) => ({ tag, videosCount }))
+      .sort((a, b) => b.videosCount - a.videosCount)
+      .slice(0, 15);
 
-    res.json({ ok: true, users, videos, sounds });
+    res.json({ ok: true, users, videos, sounds, hashtags });
   });
 
   app.delete('/api/search/history', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -2197,6 +2695,15 @@ async function startServer() {
     streamRangeFile(req, res, filePath, 'private, max-age=3600');
   });
 
+  app.get('/api/media/voiceovers/:filename', (req: Request, res: Response) => {
+    const filePath = resolveConfinedFile(VOICEOVERS_DIR, String(req.params.filename || ''));
+    if (!filePath || !fs.existsSync(filePath)) {
+      res.status(404).end();
+      return;
+    }
+    streamRangeFile(req, res, filePath, 'public, max-age=86400');
+  });
+
   for (const [route, dir] of [
     ['/api/media/posters/:filename', POSTERS_DIR],
     ['/api/media/avatars/:filename', AVATARS_DIR],
@@ -2214,6 +2721,206 @@ async function startServer() {
     });
   }
 
+  // ── Global Public SEO: robots.txt, Dynamic sitemap.xml & Share Card Meta ──
+  function getPublicBaseUrl(req: Request): string {
+    const configured = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    if (configured) return configured;
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'aratraders.space')
+      .split(',')[0]
+      .trim();
+    return `${proto}://${host}`;
+  }
+
+  function escapeHtmlAttr(val: string): string {
+    return val
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  function escapeXml(val: string): string {
+    return val
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+  }
+
+  function injectDynamicSeoHtml(html: string, req: Request): string {
+    const baseUrl = getPublicBaseUrl(req);
+    const db = loadDb();
+    let title = 'ARATRADERS — Global Short-Video Community & LIVE';
+    let description =
+      'Create, edit, stream LIVE, and discover real short videos from real creators worldwide on ARATRADERS.';
+    let canonical = `${baseUrl}/`;
+    let ogType = 'website';
+    let ogImage = `${baseUrl}/pwa-512x512.png`;
+    let robotsTag = 'index, follow';
+    let jsonLd: Record<string, unknown> = {
+      '@context': 'https://schema.org',
+      '@type': 'WebApplication',
+      name: 'ARATRADERS',
+      url: baseUrl,
+      applicationCategory: 'SocialNetworkingApplication',
+      operatingSystem: 'All',
+      description,
+    };
+
+    const videoMatch = req.path.match(/^\/v\/(vid_[a-z0-9_]+)$/i);
+    const profileMatch = req.path.match(/^\/@([a-z0-9_.]{3,24})$/i);
+
+    if (videoMatch) {
+      const video = db.videos.find((v) => v.id === videoMatch[1]);
+      const author = video ? db.users.find((u) => u.id === video.authorId && u.status === 'active') : null;
+      if (video && author && video.visibility === 'public' && isVideoPublishedNow(video) && !author.privateAccount) {
+        const cleanCap = video.caption.trim() || `Short video by @${author.username}`;
+        title = `${cleanCap.slice(0, 56)} | ARATRADERS`;
+        description = `${cleanCap.slice(0, 130)} — Watch @${author.username} on ARATRADERS.`;
+        canonical = `${baseUrl}/v/${encodeURIComponent(video.id)}`;
+        ogType = 'video.other';
+        if (video.posterFilename) {
+          ogImage = `${baseUrl}/api/media/posters/${encodeURIComponent(video.posterFilename)}`;
+        }
+        const likesCount = db.likes.filter((l) => l.videoId === video.id).length;
+        jsonLd = {
+          '@context': 'https://schema.org',
+          '@type': 'VideoObject',
+          name: cleanCap.slice(0, 110),
+          description: cleanCap,
+          thumbnailUrl: ogImage,
+          contentUrl: `${baseUrl}/api/media/videos/${encodeURIComponent(video.videoFilename)}`,
+          uploadDate: new Date(video.createdAt).toISOString(),
+          duration: video.durationSec > 0 ? `PT${video.durationSec}S` : undefined,
+          author: {
+            '@type': 'Person',
+            name: author.displayName,
+            url: `${baseUrl}/@${encodeURIComponent(author.username)}`,
+          },
+          interactionStatistic: [
+            {
+              '@type': 'InteractionCounter',
+              interactionType: { '@type': 'WatchAction' },
+              userInteractionCount: video.viewsCount,
+            },
+            {
+              '@type': 'InteractionCounter',
+              interactionType: { '@type': 'LikeAction' },
+              userInteractionCount: likesCount,
+            },
+          ],
+        };
+      } else {
+        robotsTag = 'noindex, nofollow';
+      }
+    } else if (profileMatch) {
+      const handle = profileMatch[1].toLowerCase();
+      const user = db.users.find((u) => u.username === handle && u.status === 'active');
+      if (user && !user.privateAccount) {
+        title = `${user.displayName} (@${user.username}) | ARATRADERS`;
+        description = user.bio
+          ? `${user.bio.slice(0, 130)} — Follow @${user.username} on ARATRADERS.`
+          : `Watch short videos and LIVE streams from ${user.displayName} (@${user.username}) on ARATRADERS.`;
+        canonical = `${baseUrl}/@${encodeURIComponent(user.username)}`;
+        ogType = 'profile';
+        if (user.avatarUrl && user.avatarUrl.startsWith('/')) {
+          ogImage = `${baseUrl}${user.avatarUrl}`;
+        }
+        jsonLd = {
+          '@context': 'https://schema.org',
+          '@type': 'Person',
+          name: user.displayName,
+          alternateName: `@${user.username}`,
+          url: canonical,
+          image: ogImage,
+          description: user.bio || undefined,
+        };
+      } else {
+        robotsTag = 'noindex, nofollow';
+      }
+    }
+
+    const safeJsonLd = JSON.stringify(jsonLd).replace(/</g, '\\u003c');
+    const seoBlock = [
+      `<meta name="robots" content="${escapeHtmlAttr(robotsTag)}" />`,
+      `<link rel="canonical" href="${escapeHtmlAttr(canonical)}" />`,
+      `<meta property="og:type" content="${escapeHtmlAttr(ogType)}" />`,
+      `<meta property="og:site_name" content="ARATRADERS" />`,
+      `<meta property="og:url" content="${escapeHtmlAttr(canonical)}" />`,
+      `<meta property="og:image" content="${escapeHtmlAttr(ogImage)}" />`,
+      `<meta name="twitter:card" content="summary_large_image" />`,
+      `<meta name="twitter:title" content="${escapeHtmlAttr(title)}" />`,
+      `<meta name="twitter:description" content="${escapeHtmlAttr(description)}" />`,
+      `<meta name="twitter:image" content="${escapeHtmlAttr(ogImage)}" />`,
+      `<script type="application/ld+json">${safeJsonLd}</script>`,
+    ].join('\n    ');
+
+    return html
+      .replace(/<title>[^<]*<\/title>/i, `<title>${escapeHtmlAttr(title)}</title>`)
+      .replace(
+        /<meta\s+name="description"[^>]*>/i,
+        `<meta name="description" content="${escapeHtmlAttr(description)}" />`
+      )
+      .replace(
+        /<meta\s+property="og:title"[^>]*>/i,
+        `<meta property="og:title" content="${escapeHtmlAttr(title)}" />`
+      )
+      .replace(
+        /<meta\s+property="og:description"[^>]*>/i,
+        `<meta property="og:description" content="${escapeHtmlAttr(description)}" />`
+      )
+      .replace('</head>', `    ${seoBlock}\n  </head>`);
+  }
+
+  app.get('/robots.txt', (req: Request, res: Response) => {
+    const baseUrl = getPublicBaseUrl(req);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.send(
+      [
+        'User-agent: *',
+        'Allow: /',
+        'Allow: /v/',
+        'Allow: /@',
+        'Disallow: /api/',
+        'Disallow: /admin',
+        `Sitemap: ${baseUrl}/sitemap.xml`,
+      ].join('\n')
+    );
+  });
+
+  app.get('/sitemap.xml', (req: Request, res: Response) => {
+    const baseUrl = getPublicBaseUrl(req);
+    const db = loadDb();
+    const urls: string[] = [
+      `<url><loc>${escapeXml(baseUrl + '/')}</loc><changefreq>hourly</changefreq><priority>1.0</priority></url>`,
+    ];
+
+    for (const v of db.videos) {
+      if (v.visibility !== 'public' || !isVideoPublishedNow(v)) continue;
+      const author = db.users.find((u) => u.id === v.authorId && u.status === 'active');
+      if (!author || author.privateAccount) continue;
+      const lastmod = new Date(v.updatedAt || v.createdAt).toISOString();
+      urls.push(
+        `<url><loc>${escapeXml(`${baseUrl}/v/${encodeURIComponent(v.id)}`)}</loc><lastmod>${lastmod}</lastmod><changefreq>weekly</changefreq><priority>0.8</priority></url>`
+      );
+    }
+
+    for (const u of db.users) {
+      if (u.status !== 'active' || u.privateAccount) continue;
+      const lastmod = new Date(u.createdAt).toISOString();
+      urls.push(
+        `<url><loc>${escapeXml(`${baseUrl}/@${encodeURIComponent(u.username)}`)}</loc><lastmod>${lastmod}</lastmod><changefreq>daily</changefreq><priority>0.7</priority></url>`
+      );
+    }
+
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.send(
+      `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join('\n')}\n</urlset>`
+    );
+  });
+
   const httpServer = http.createServer(app);
   realtimeHub.attach(httpServer);
 
@@ -2230,10 +2937,35 @@ async function startServer() {
       },
       appType: 'spa',
     });
+
+    // Dynamic SSR SEO meta for public /v/:id & /@:username pages even in dev mode
+    app.get(['/v/:id', '/@:username'], async (req: Request, res: Response, next) => {
+      try {
+        const rawHtml = fs.readFileSync(path.resolve(__dirname, 'index.html'), 'utf8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(injectDynamicSeoHtml(transformed, req));
+      } catch (e) {
+        next(e);
+      }
+    });
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          if (
+            filePath.endsWith('index.html') ||
+            filePath.endsWith('sw.js') ||
+            filePath.endsWith('manifest.webmanifest')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('*', (req, res) => {
       if (req.path.startsWith('/api/')) {
         res.status(404).json({ ok: false, error: 'API route not found.' });
@@ -2241,7 +2973,12 @@ async function startServer() {
       }
       const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
+        const rawHtml = fs.readFileSync(indexFile, 'utf8');
+        res
+          .status(200)
+          .setHeader('Content-Type', 'text/html; charset=utf-8')
+          .setHeader('Cache-Control', 'no-cache, no-store, must-revalidate')
+          .send(injectDynamicSeoHtml(rawHtml, req));
       } else {
         res.status(503).send('Production build missing. Run npm run build.');
       }

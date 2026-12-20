@@ -7,6 +7,7 @@ import {
   Bookmark,
   Coins,
   Copy,
+  Edit3,
   ExternalLink,
   Film,
   Heart,
@@ -22,6 +23,7 @@ import {
   Repeat2,
   Send,
   Shield,
+  Trash2,
   Upload,
   User,
   UserPlus,
@@ -91,6 +93,15 @@ export function ProfileView({
   const [savingEdit, setSavingEdit] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [uploadingCover, setUploadingCover] = useState(false);
+
+  // Own Post Management Modal
+  const [editingPost, setEditingPost] = useState<VideoItem | null>(null);
+  const [postCaption, setPostCaption] = useState('');
+  const [postCategory, setPostCategory] = useState('General');
+  const [postVisibility, setPostVisibility] = useState<'public' | 'followers' | 'private'>('public');
+  const [postAllowComments, setPostAllowComments] = useState(true);
+  const [postAllowDownload, setPostAllowDownload] = useState(true);
+  const [savingPost, setSavingPost] = useState(false);
 
   const isOwnProfile = Boolean(currentUser && profile && currentUser.id === profile.id);
 
@@ -277,8 +288,50 @@ export function ProfileView({
     setEditing(true);
   };
 
+  const openEditPostModal = (v: VideoItem) => {
+    setEditingPost(v);
+    setPostCaption(v.caption);
+    setPostCategory(v.category || 'General');
+    setPostVisibility(v.visibility);
+    setPostAllowComments(v.allowComments);
+    setPostAllowDownload(v.allowDownload);
+  };
+
+  const handleSavePostChanges = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPost) return;
+    setSavingPost(true);
+    try {
+      await api.updateVideo(editingPost.id, {
+        caption: postCaption,
+        category: postCategory,
+        visibility: postVisibility,
+        allowComments: postAllowComments,
+        allowDownload: postAllowDownload,
+      });
+      setEditingPost(null);
+      onNotify('Post updated permanently.');
+      if (targetUsername) void loadProfile(targetUsername);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not update post.');
+    } finally {
+      setSavingPost(false);
+    }
+  };
+
+  const handleDeleteOwnPost = async (videoId: string) => {
+    try {
+      await api.deleteVideo(videoId);
+      setEditingPost(null);
+      onNotify('Post permanently deleted.');
+      if (targetUsername) void loadProfile(targetUsername);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not delete post.');
+    }
+  };
+
   const copyProfileLink = async () => {
-    const link = `${window.location.origin}/?u=${encodeURIComponent(profile.username)}`;
+    const link = `${window.location.origin}/@${encodeURIComponent(profile.username)}`;
     try {
       await navigator.clipboard.writeText(link);
       onNotify('Profile link copied.');
@@ -692,6 +745,16 @@ export function ProfileView({
                     <span>{formatCompactCount(video.viewsCount)}</span>
                   </div>
                 </button>
+                {isOwnProfile && (activeTab === 'videos' || activeTab === 'private') && (
+                  <button
+                    type="button"
+                    onClick={() => openEditPostModal(video)}
+                    aria-label="Edit post"
+                    className="absolute top-1.5 right-1.5 w-7 h-7 rounded-full bg-black/70 hover:bg-black/90 text-white flex items-center justify-center"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                  </button>
+                )}
                 {activeTab === 'private' && video.status !== 'published' && (
                   <button
                     type="button"
@@ -773,7 +836,7 @@ export function ProfileView({
               <p className="text-xs text-[var(--text-muted)]">@{profile.username}</p>
             </div>
             <div className="p-4 rounded-2xl bg-[var(--surface-1)] text-xs font-mono text-[var(--text-primary)] break-all">
-              {window.location.origin}/?u={profile.username}
+              {window.location.origin}/@{profile.username}
             </div>
             <button
               type="button"
@@ -894,6 +957,116 @@ export function ProfileView({
                 {savingEdit && <Loader2 className="w-4 h-4 animate-spin" />}
                 Save
               </button>
+            </div>
+          </form>
+        </div>
+      )}
+      {/* Edit Own Post Modal */}
+      {editingPost && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setEditingPost(null)}
+        >
+          <form
+            onSubmit={handleSavePostChanges}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-[var(--surface-0)] border border-[var(--border-subtle)] rounded-2xl p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold">Manage post</h3>
+              <button
+                type="button"
+                onClick={() => setEditingPost(null)}
+                className="p-1 text-[var(--text-muted)]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[var(--text-muted)] mb-1">
+                Caption &amp; #hashtags
+              </label>
+              <textarea
+                rows={3}
+                maxLength={500}
+                value={postCaption}
+                onChange={(e) => setPostCaption(e.target.value)}
+                className="w-full rounded-xl bg-[var(--surface-1)] border border-[var(--border-subtle)] p-3 text-sm"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-[var(--text-muted)] mb-1">
+                  Visibility
+                </label>
+                <select
+                  value={postVisibility}
+                  onChange={(e) =>
+                    setPostVisibility(e.target.value as 'public' | 'followers' | 'private')
+                  }
+                  className="w-full h-10 rounded-xl bg-[var(--surface-1)] border border-[var(--border-subtle)] px-3 text-xs"
+                >
+                  <option value="public">Public (Worldwide)</option>
+                  <option value="followers">Followers only</option>
+                  <option value="private">Private (Only me)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[var(--text-muted)] mb-1">
+                  Category
+                </label>
+                <input
+                  type="text"
+                  value={postCategory}
+                  onChange={(e) => setPostCategory(e.target.value)}
+                  className="w-full h-10 rounded-xl bg-[var(--surface-1)] border border-[var(--border-subtle)] px-3 text-xs"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <label className="flex items-center justify-between px-3 py-2 rounded-xl bg-[var(--surface-1)] border border-[var(--border-subtle)]">
+                <span>Allow comments</span>
+                <input
+                  type="checkbox"
+                  checked={postAllowComments}
+                  onChange={(e) => setPostAllowComments(e.target.checked)}
+                  className="accent-[#fe2c55]"
+                />
+              </label>
+              <label className="flex items-center justify-between px-3 py-2 rounded-xl bg-[var(--surface-1)] border border-[var(--border-subtle)]">
+                <span>Allow download</span>
+                <input
+                  type="checkbox"
+                  checked={postAllowDownload}
+                  onChange={(e) => setPostAllowDownload(e.target.checked)}
+                  className="accent-[#fe2c55]"
+                />
+              </label>
+            </div>
+            <div className="flex items-center justify-between pt-2 border-t border-[var(--border-subtle)]">
+              <button
+                type="button"
+                onClick={() => void handleDeleteOwnPost(editingPost.id)}
+                className="h-10 px-3.5 rounded-xl bg-rose-500/15 text-rose-500 text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Delete post
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingPost(null)}
+                  className="h-10 px-4 rounded-xl bg-[var(--surface-1)] text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingPost}
+                  className="h-10 px-5 rounded-xl bg-[#fe2c55] text-white text-xs font-semibold disabled:opacity-50"
+                >
+                  {savingPost ? 'Saving...' : 'Save'}
+                </button>
+              </div>
             </div>
           </form>
         </div>
