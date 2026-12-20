@@ -2214,11 +2214,20 @@ async function startServer() {
     });
   }
 
+  const httpServer = http.createServer(app);
+  realtimeHub.attach(httpServer);
+
   // ── Vite Dev Middleware / Production Dist Static ─────────────────────────
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: {
+          server: httpServer,
+          path: '/__vite_hmr',
+        },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -2238,9 +2247,6 @@ async function startServer() {
       }
     });
   }
-
-  const httpServer = http.createServer(app);
-  realtimeHub.attach(httpServer);
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`ARATRADERS Platform + WebSockets listening on http://0.0.0.0:${PORT}`);

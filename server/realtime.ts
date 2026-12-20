@@ -18,7 +18,17 @@ class RealtimeHub {
   private roomSockets = new Map<string, Set<string>>();
 
   attach(server: HttpServer): void {
-    this.wss = new WebSocketServer({ server, path: '/ws' });
+    this.wss = new WebSocketServer({ noServer: true });
+
+    server.on('upgrade', (req, socket, head) => {
+      const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+      if (pathname !== '/ws') {
+        return;
+      }
+      this.wss?.handleUpgrade(req, socket, head, (ws) => {
+        this.wss?.emit('connection', ws, req);
+      });
+    });
 
     this.wss.on('connection', (ws, req) => {
       const socketId = generateId('ws');
