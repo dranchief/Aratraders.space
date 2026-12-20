@@ -123,17 +123,33 @@ export function registerEconomyAndAdminRoutes(app: Express): void {
     }
   );
 
+  const processedGiftKeys = new Map<string, number>();
+
   // Backend-authoritative Gift Send (Live Stream or Video)
   app.post(
     '/api/gifts/send',
     requireAuth,
     rateLimitMiddleware('gift_send', 30),
     (req: AuthenticatedRequest, res: Response) => {
+      const idempotencyKey = String(req.body?.idempotencyKey || '').trim().slice(0, 80);
+      if (idempotencyKey) {
+        const nowCheck = Date.now();
+        for (const [k, ts] of processedGiftKeys.entries()) {
+          if (nowCheck - ts > 5 * 60 * 1000) processedGiftKeys.delete(k);
+        }
+        const scopedKey = `${req.authUser!.id}:${idempotencyKey}`;
+        if (processedGiftKeys.has(scopedKey)) {
+          res.status(409).json({ ok: false, error: 'Duplicate gift request already processed.' });
+          return;
+        }
+        processedGiftKeys.set(scopedKey, nowCheck);
+      }
+
       const giftId = String(req.body?.giftId || '');
       const recipientId = String(req.body?.recipientId || '');
       const roomId = req.body?.roomId ? String(req.body.roomId) : null;
       const videoId = req.body?.videoId ? String(req.body.videoId) : null;
-      const quantity = Math.max(1, Math.min(50, Math.floor(Number(req.body?.quantity || 1))));
+      const quantity = Math.max(1, Math.min(99, Math.floor(Number(req.body?.quantity || 1))));
 
       const db = loadDb();
       const sender = db.users.find((u) => u.id === req.authUser!.id);
@@ -151,6 +167,14 @@ export function registerEconomyAndAdminRoutes(app: Express): void {
       if (!gift) {
         res.status(404).json({ ok: false, error: 'Selected gift is unavailable.' });
         return;
+      }
+
+      if (roomId) {
+        const activeRoomCheck = db.liveRooms.find((r) => r.id === roomId && r.status === 'live');
+        if (activeRoomCheck && activeRoomCheck.allowGifts === false) {
+          res.status(403).json({ ok: false, error: 'Gifts are currently turned off for this LIVE.' });
+          return;
+        }
       }
 
       const totalCost = gift.coinCost * quantity;
@@ -201,7 +225,17 @@ export function registerEconomyAndAdminRoutes(app: Express): void {
         const room = db.liveRooms.find((r) => r.id === roomId && r.status === 'live');
         if (room) {
           room.totalGiftsCoins += totalCost;
-          if (room.pkOpponentId) {
+          if (!room.supporterTotals || typeof room.supporterTotals !== 'object') {
+            room.supporterTotals = {};
+          }
+          room.supporterTotals[sender.id] = (room.supporterTotals[sender.id] || 0) + totalCost;
+          if (room.goalUnit === 'coins') {
+            room.goalProgress = (room.goalProgress || 0) + totalCost;
+          } else if (room.goalUnit !== 'likes') {
+            room.goalProgress = (room.goalProgress || 0) + quantity;
+          }
+
+          if (room.pkOpponentId && (!room.pkEndsAt || room.pkEndsAt > now)) {
             if (recipient.id === room.pkOpponentId) {
               room.pkOpponentScore += totalCost;
             } else {
@@ -231,6 +265,8 @@ export function registerEconomyAndAdminRoutes(app: Express): void {
             pkHostScore: room.pkHostScore,
             pkOpponentScore: room.pkOpponentScore,
             totalGiftsCoins: room.totalGiftsCoins,
+            goalProgress: room.goalProgress,
+            goalTarget: room.goalTarget,
           });
         }
       }

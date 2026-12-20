@@ -31,6 +31,7 @@ import { InboxView } from './components/InboxView';
 import { LiveView } from './components/LiveView';
 import { MessagesView } from './components/MessagesView';
 import { ProfileView } from './components/ProfileView';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstall';
 import { SearchView } from './components/SearchView';
 import { SettingsView } from './components/SettingsView';
 import { UploadStudio } from './components/UploadStudio';
@@ -75,6 +76,7 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [walletOpen, setWalletOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [liveRoomActive, setLiveRoomActive] = useState(false);
 
   const [remixSource, setRemixSource] = useState<{
     video: VideoItem;
@@ -342,7 +344,8 @@ export default function App() {
   };
 
   const isFeedView = view === 'foryou' || view === 'following' || view === 'friends';
-  const hideMobileBottomBar = view === 'upload' || view === 'search' || view === 'settings';
+  const hideMobileBottomBar =
+    view === 'upload' || view === 'search' || view === 'settings' || liveRoomActive;
   const isDarkBottomBar = isFeedView || view === 'live';
   const totalInboxUnread = unreadCount + unreadMessages;
 
@@ -433,6 +436,7 @@ export default function App() {
         </div>
 
         <div className="space-y-2.5 px-1 pt-4">
+          <PWAInstallButton variant="sidebar" onNotify={showToast} />
           <button
             type="button"
             onClick={() => setWalletOpen(true)}
@@ -531,6 +535,7 @@ export default function App() {
             onUserUpdated={(patch) =>
               setCurrentUser((prev) => (prev ? { ...prev, ...patch } : prev))
             }
+            onActiveRoomChange={setLiveRoomActive}
             onNotify={showToast}
           />
         )}
@@ -686,10 +691,14 @@ export default function App() {
             onOpenAdmin={() => navigateTo('admin')}
             onSwitchAccount={() => setAuthModalOpen(true)}
             onLogout={() => void handleLogout()}
+            onCurrentUserUpdated={(u) => setCurrentUser(u)}
+            onRefreshFeed={() => void refreshFeed('foryou')}
             onNotify={showToast}
           />
         )}
       </main>
+
+      <OfflineIndicator />
 
       {/* Authentic 5-Tab TikTok Mobile Bottom Bar: Home | Explore | + | Inbox | Me */}
       {!hideMobileBottomBar && (

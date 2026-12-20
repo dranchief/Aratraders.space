@@ -114,6 +114,48 @@ export interface StoryItem {
   author: PublicUser;
 }
 
+export interface UserPreferences {
+  language: 'en' | 'sw';
+  autoPlayNext: boolean;
+  autoCaptions: boolean;
+  defaultQuality: 'auto' | 'high' | 'saver';
+  restrictedMode: boolean;
+  showOnlineStatus: boolean;
+  reducedMotion: boolean;
+  defaultAllowComments: boolean;
+  defaultAllowDuet: boolean;
+  defaultAllowStitch: boolean;
+  defaultAllowDownload: boolean;
+  commentFilterWords: string[];
+  notifyLikes: boolean;
+  notifyComments: boolean;
+  notifyFollows: boolean;
+  notifyMessages: boolean;
+  notifyLive: boolean;
+  notifyGifts: boolean;
+  giftSoundEffects: boolean;
+}
+
+export interface LiveViewerItem {
+  user: PublicUser;
+  giftsCoins: number;
+  rank: number | null;
+  isGuest: boolean;
+  isModerator: boolean;
+}
+
+export interface LiveEndReport {
+  roomId: string;
+  durationSec: number;
+  totalViewers: number;
+  peakViewers: number;
+  totalLikes: number;
+  totalComments: number;
+  totalGiftsCoins: number;
+  eligibleEarningsCoins: number;
+  sharesCount: number;
+}
+
 export interface LiveRoomItem {
   id: string;
   hostId: string;
@@ -124,10 +166,27 @@ export interface LiveRoomItem {
   pkOpponentId: string | null;
   pkHostScore: number;
   pkOpponentScore: number;
+  pkEndsAt?: number | null;
   moderatorIds: string[];
   mutedUserIds: string[];
   blockedUserIds: string[];
   guestIds: string[];
+  guestRequests?: string[];
+  likesCount?: number;
+  sharesCount?: number;
+  totalComments?: number;
+  goalTitle?: string;
+  goalTarget?: number;
+  goalProgress?: number;
+  goalUnit?: 'gifts' | 'coins' | 'likes';
+  allowComments?: boolean;
+  allowGifts?: boolean;
+  allowGuests?: boolean;
+  allowPk?: boolean;
+  slowModeSec?: number;
+  blockedWords?: string[];
+  dailyRank?: number | null;
+  activeViewerAvatars?: Array<{ id: string; username: string; displayName: string; avatarUrl: string | null }>;
   peakViewers: number;
   viewerCount: number;
   totalGiftsCoins: number;

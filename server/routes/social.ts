@@ -295,11 +295,39 @@ export function registerSocialRoutes(app: Express): void {
   });
 
   // ── Real-Time Live Streaming Rooms ────────────────────────────────────────
+  const liveChatCooldowns = new Map<string, number>();
+
+  function computeDailyHostRanks(db: PlatformDatabase): Map<string, number> {
+    const startOfDay = Date.now() - 24 * 60 * 60 * 1000;
+    const hostTotals = new Map<string, number>();
+    for (const r of db.liveRooms) {
+      if (r.createdAt >= startOfDay || r.status === 'live') {
+        hostTotals.set(r.hostId, (hostTotals.get(r.hostId) || 0) + (r.totalGiftsCoins || 0) + (r.likesCount || 0));
+      }
+    }
+    const sorted = Array.from(hostTotals.entries()).sort((a, b) => b[1] - a[1]);
+    const rankMap = new Map<string, number>();
+    sorted.forEach(([hostId], i) => rankMap.set(hostId, i + 1));
+    return rankMap;
+  }
+
+  function getSupporterRank(room: { supporterTotals?: Record<string, number> }, userId: string): number | null {
+    const totals = room.supporterTotals || {};
+    const val = totals[userId] || 0;
+    if (val <= 0) return null;
+    const sorted = Object.entries(totals)
+      .filter(([, v]) => v > 0)
+      .sort((a, b) => b[1] - a[1]);
+    const idx = sorted.findIndex(([uid]) => uid === userId);
+    return idx >= 0 && idx < 10 ? idx + 1 : null;
+  }
+
   app.get('/api/live', (req: AuthenticatedRequest, res: Response) => {
     const db = loadDb();
     const viewerId = req.authUser?.id || null;
     const onlineIds = realtimeHub.getOnlineUserIds();
     const includeEnded = req.query.includeEnded === '1';
+    const dailyRanks = computeDailyHostRanks(db);
 
     const rooms = db.liveRooms
       .filter((r) => includeEnded || r.status === 'live')
@@ -309,9 +337,23 @@ export function registerSocialRoutes(app: Express): void {
         const host = db.users.find((u) => u.id === r.hostId);
         if (!host) return null;
         const pkOpponent = r.pkOpponentId ? db.users.find((u) => u.id === r.pkOpponentId) : null;
+        const activeIds = r.status === 'live' ? realtimeHub.getLiveViewerUserIds(r.id) : [];
+        const activeViewerAvatars = activeIds
+          .filter((uid) => uid !== r.hostId)
+          .slice(0, 3)
+          .map((uid) => db.users.find((u) => u.id === uid))
+          .filter((u): u is NonNullable<typeof u> => Boolean(u))
+          .map((u) => ({
+            id: u.id,
+            username: u.username,
+            displayName: u.displayName,
+            avatarUrl: u.avatarUrl,
+          }));
         return {
           ...r,
           viewerCount: r.status === 'live' ? realtimeHub.getLiveViewerCount(r.id) : 0,
+          dailyRank: dailyRanks.get(r.hostId) || null,
+          activeViewerAvatars,
           host: toPublicUser(db, host, viewerId, onlineIds),
           pkOpponent: pkOpponent ? toPublicUser(db, pkOpponent, viewerId, onlineIds) : null,
           isHost: Boolean(viewerId && viewerId === r.hostId),
@@ -330,8 +372,19 @@ export function registerSocialRoutes(app: Express): void {
       res.status(400).json({ ok: false, error: 'Enter a title for your live stream.' });
       return;
     }
+    const goalTitle = String(req.body?.goalTitle || 'LIVE Goal').trim().slice(0, 40) || 'LIVE Goal';
+    const goalTarget = Math.max(1, Math.min(100000, Math.floor(Number(req.body?.goalTarget || 20))));
+    const goalUnit =
+      req.body?.goalUnit === 'coins' || req.body?.goalUnit === 'likes' ? req.body.goalUnit : 'gifts';
+    const slowModeSec = Math.max(0, Math.min(60, Math.floor(Number(req.body?.slowModeSec || 0))));
+    const blockedWords = Array.isArray(req.body?.blockedWords)
+      ? req.body.blockedWords
+          .map((w: unknown) => String(w || '').trim().toLowerCase().slice(0, 32))
+          .filter(Boolean)
+          .slice(0, 30)
+      : [];
+
     const db = loadDb();
-    // End any previous active room owned by the same host
     for (const r of db.liveRooms) {
       if (r.hostId === req.authUser!.id && r.status === 'live') {
         r.status = 'ended';
@@ -348,10 +401,27 @@ export function registerSocialRoutes(app: Express): void {
       pkOpponentId: null,
       pkHostScore: 0,
       pkOpponentScore: 0,
+      pkEndsAt: null,
       moderatorIds: [],
       mutedUserIds: [],
       blockedUserIds: [],
       guestIds: [],
+      guestRequests: [],
+      likesCount: 0,
+      sharesCount: 0,
+      totalComments: 0,
+      goalTitle,
+      goalTarget,
+      goalProgress: 0,
+      goalUnit: goalUnit as 'gifts' | 'coins' | 'likes',
+      allowComments: req.body?.allowComments !== false,
+      allowGifts: req.body?.allowGifts !== false,
+      allowGuests: req.body?.allowGuests !== false,
+      allowPk: req.body?.allowPk !== false,
+      slowModeSec,
+      blockedWords,
+      uniqueViewerIds: [req.authUser!.id],
+      supporterTotals: {},
       peakViewers: 1,
       totalGiftsCoins: 0,
       replayVideoId: null,
@@ -360,7 +430,6 @@ export function registerSocialRoutes(app: Express): void {
     };
     db.liveRooms.unshift(room);
 
-    // Notify followers that creator went live
     const followers = db.follows.filter((f) => f.followingId === req.authUser!.id).slice(0, 100);
     for (const f of followers) {
       pushNotification(db, {
@@ -378,12 +447,201 @@ export function registerSocialRoutes(app: Express): void {
       room: {
         ...room,
         viewerCount: 1,
+        dailyRank: computeDailyHostRanks(db).get(room.hostId) || 1,
+        activeViewerAvatars: [],
         host: toPublicUser(db, req.authUser!, req.authUser!.id, realtimeHub.getOnlineUserIds()),
         pkOpponent: null,
         isHost: true,
         isModerator: true,
       },
     });
+  });
+
+  app.get('/api/live/:id/viewers', (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const room = db.liveRooms.find((r) => r.id === req.params.id);
+    if (!room) {
+      res.status(404).json({ ok: false, error: 'Live room not found.' });
+      return;
+    }
+    const viewerId = req.authUser?.id || null;
+    const onlineIds = realtimeHub.getOnlineUserIds();
+    const connectedIds = room.status === 'live' ? realtimeHub.getLiveViewerUserIds(room.id) : [];
+    const supporterTotals = room.supporterTotals || {};
+
+    const viewers = connectedIds
+      .map((uid) => {
+        const u = db.users.find((x) => x.id === uid && x.status === 'active');
+        if (!u) return null;
+        return {
+          user: toPublicUser(db, u, viewerId, onlineIds),
+          giftsCoins: supporterTotals[uid] || 0,
+          rank: getSupporterRank(room, uid),
+          isGuest: room.guestIds.includes(uid),
+          isModerator: room.moderatorIds.includes(uid) || room.hostId === uid,
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => (b?.giftsCoins || 0) - (a?.giftsCoins || 0));
+
+    const topSupporters = Object.entries(supporterTotals)
+      .filter(([, coins]) => coins > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 20)
+      .map(([uid, coins], i) => {
+        const u = db.users.find((x) => x.id === uid && x.status === 'active');
+        if (!u) return null;
+        return {
+          rank: i + 1,
+          coins,
+          user: toPublicUser(db, u, viewerId, onlineIds),
+        };
+      })
+      .filter(Boolean);
+
+    const dailyStart = Date.now() - 24 * 60 * 60 * 1000;
+    const hostScores = new Map<string, number>();
+    for (const r of db.liveRooms) {
+      if (r.createdAt >= dailyStart || r.status === 'live') {
+        hostScores.set(r.hostId, (hostScores.get(r.hostId) || 0) + (r.totalGiftsCoins || 0) + (r.likesCount || 0));
+      }
+    }
+    const dailyRanking = Array.from(hostScores.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 20)
+      .map(([hid, points], idx) => {
+        const h = db.users.find((u) => u.id === hid);
+        if (!h) return null;
+        return {
+          rank: idx + 1,
+          points,
+          user: toPublicUser(db, h, viewerId, onlineIds),
+        };
+      })
+      .filter(Boolean);
+
+    const guestRequests = (room.guestRequests || [])
+      .map((uid) => db.users.find((u) => u.id === uid && u.status === 'active'))
+      .filter((u): u is NonNullable<typeof u> => Boolean(u))
+      .map((u) => toPublicUser(db, u, viewerId, onlineIds));
+
+    const activeGuests = room.guestIds
+      .map((uid) => db.users.find((u) => u.id === uid && u.status === 'active'))
+      .filter((u): u is NonNullable<typeof u> => Boolean(u))
+      .map((u) => toPublicUser(db, u, viewerId, onlineIds));
+
+    res.json({
+      ok: true,
+      viewerCount: room.status === 'live' ? realtimeHub.getLiveViewerCount(room.id) : 0,
+      viewers,
+      topSupporters,
+      dailyRanking,
+      guestRequests,
+      activeGuests,
+    });
+  });
+
+  app.post('/api/live/:id/like', requireAuth, rateLimitMiddleware('live_like', 60), (req: AuthenticatedRequest, res: Response) => {
+    const count = Math.max(1, Math.min(25, Math.floor(Number(req.body?.count || 1))));
+    const db = loadDb();
+    const room = db.liveRooms.find((r) => r.id === req.params.id && r.status === 'live');
+    if (!room) {
+      res.status(404).json({ ok: false, error: 'Live stream has ended.' });
+      return;
+    }
+    room.likesCount = (room.likesCount || 0) + count;
+    if (room.goalUnit === 'likes') {
+      room.goalProgress = (room.goalProgress || 0) + count;
+    }
+    saveDb(db);
+    realtimeHub.broadcastToRoom(room.id, {
+      type: 'live:like',
+      roomId: room.id,
+      likesCount: room.likesCount,
+      goalProgress: room.goalProgress,
+      goalTarget: room.goalTarget,
+      delta: count,
+      userId: req.authUser!.id,
+    });
+    res.json({ ok: true, likesCount: room.likesCount, goalProgress: room.goalProgress });
+  });
+
+  app.post('/api/live/:id/share', rateLimitMiddleware('live_share', 30), (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const room = db.liveRooms.find((r) => r.id === req.params.id && r.status === 'live');
+    if (!room) {
+      res.status(404).json({ ok: false, error: 'Live stream not found.' });
+      return;
+    }
+    room.sharesCount = (room.sharesCount || 0) + 1;
+    saveDb(db);
+    realtimeHub.broadcastToRoom(room.id, {
+      type: 'live:share',
+      roomId: room.id,
+      sharesCount: room.sharesCount,
+    });
+    res.json({ ok: true, sharesCount: room.sharesCount });
+  });
+
+  app.post('/api/live/:id/guest-request', requireAuth, rateLimitMiddleware('live_guest_req', 10), (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const room = db.liveRooms.find((r) => r.id === req.params.id && r.status === 'live');
+    if (!room) {
+      res.status(404).json({ ok: false, error: 'Live room not found.' });
+      return;
+    }
+    if (room.allowGuests === false) {
+      res.status(403).json({ ok: false, error: 'The host has disabled multi-guest requests.' });
+      return;
+    }
+    if (room.blockedUserIds.includes(req.authUser!.id)) {
+      res.status(403).json({ ok: false, error: 'You cannot request to join this LIVE.' });
+      return;
+    }
+    if (!Array.isArray(room.guestRequests)) room.guestRequests = [];
+    if (!room.guestRequests.includes(req.authUser!.id) && !room.guestIds.includes(req.authUser!.id)) {
+      room.guestRequests.push(req.authUser!.id);
+      pushNotification(db, {
+        recipientId: room.hostId,
+        actorId: req.authUser!.id,
+        type: 'live_invite',
+        roomId: room.id,
+        text: `requested to join your LIVE as a guest`,
+      });
+      saveDb(db);
+      realtimeHub.broadcastToRoom(room.id, {
+        type: 'live:guest_request',
+        roomId: room.id,
+        requester: toPublicUser(db, req.authUser!, room.hostId, realtimeHub.getOnlineUserIds()),
+        guestRequestsCount: room.guestRequests.length,
+      });
+    }
+    res.json({ ok: true, requested: true });
+  });
+
+  app.post('/api/live/:id/report', requireAuth, rateLimitMiddleware('live_report', 8), (req: AuthenticatedRequest, res: Response) => {
+    const reason = String(req.body?.reason || '').trim().slice(0, 300);
+    if (reason.length < 3) {
+      res.status(400).json({ ok: false, error: 'Select or enter a report reason.' });
+      return;
+    }
+    const db = loadDb();
+    const room = db.liveRooms.find((r) => r.id === req.params.id);
+    if (!room) {
+      res.status(404).json({ ok: false, error: 'Live room not found.' });
+      return;
+    }
+    db.reports.unshift({
+      id: generateId('rep'),
+      targetType: 'live',
+      targetId: room.id,
+      reporterId: req.authUser!.id,
+      reason,
+      status: 'open',
+      createdAt: Date.now(),
+    });
+    saveDb(db);
+    res.status(201).json({ ok: true });
   });
 
   app.get('/api/live/:id/messages', (req: AuthenticatedRequest, res: Response) => {
@@ -397,11 +655,12 @@ export function registerSocialRoutes(app: Express): void {
     const onlineIds = realtimeHub.getOnlineUserIds();
     const messages = db.liveMessages
       .filter((m) => m.roomId === room.id)
-      .slice(-80)
+      .slice(-100)
       .map((m) => {
         const sender = db.users.find((u) => u.id === m.senderId);
         return {
           ...m,
+          supporterRank: getSupporterRank(room, m.senderId),
           sender: sender ? toPublicUser(db, sender, viewerId, onlineIds) : null,
         };
       });
@@ -420,10 +679,39 @@ export function registerSocialRoutes(app: Express): void {
       res.status(404).json({ ok: false, error: 'Live stream has ended or does not exist.' });
       return;
     }
+    const isHostOrMod = room.hostId === req.authUser!.id || room.moderatorIds.includes(req.authUser!.id);
+    if (room.allowComments === false && !isHostOrMod) {
+      res.status(403).json({ ok: false, error: 'Comments are turned off for this LIVE.' });
+      return;
+    }
     if (room.blockedUserIds.includes(req.authUser!.id) || room.mutedUserIds.includes(req.authUser!.id)) {
       res.status(403).json({ ok: false, error: 'You are muted or blocked in this live room.' });
       return;
     }
+    if (!isHostOrMod && room.slowModeSec && room.slowModeSec > 0) {
+      const key = `${room.id}:${req.authUser!.id}`;
+      const lastTs = liveChatCooldowns.get(key) || 0;
+      const waitMs = room.slowModeSec * 1000 - (Date.now() - lastTs);
+      if (waitMs > 0) {
+        res.status(429).json({
+          ok: false,
+          error: `Slow mode is on. Wait ${Math.ceil(waitMs / 1000)}s before commenting again.`,
+        });
+        return;
+      }
+      liveChatCooldowns.set(key, Date.now());
+    }
+
+    const lower = text.toLowerCase();
+    const blockedWords = room.blockedWords || [];
+    if (!isHostOrMod && blockedWords.some((w) => w && lower.includes(w))) {
+      res.status(400).json({
+        ok: false,
+        error: 'Your comment was filtered by this LIVE room safety settings.',
+      });
+      return;
+    }
+
     const msg = {
       id: generateId('lmsg'),
       roomId: room.id,
@@ -433,11 +721,13 @@ export function registerSocialRoutes(app: Express): void {
       createdAt: Date.now(),
     };
     db.liveMessages.push(msg);
+    room.totalComments = (room.totalComments || 0) + 1;
     if (db.liveMessages.length > 5000) db.liveMessages = db.liveMessages.slice(-5000);
     saveDb(db);
 
     const hydrated = {
       ...msg,
+      supporterRank: getSupporterRank(room, req.authUser!.id),
       sender: toPublicUser(db, req.authUser!, req.authUser!.id, realtimeHub.getOnlineUserIds()),
     };
     realtimeHub.broadcastToRoom(room.id, { type: 'live:message', roomId: room.id, message: hydrated });
@@ -474,26 +764,82 @@ export function registerSocialRoutes(app: Express): void {
       realtimeHub.sendToUser(targetUserId, { type: 'live:blocked', roomId: room.id });
     } else if (action === 'add_mod' && targetUserId && room.hostId === actorId) {
       if (!room.moderatorIds.includes(targetUserId)) room.moderatorIds.push(targetUserId);
-    } else if (action === 'invite_guest' && targetUserId && room.hostId === actorId) {
+    } else if ((action === 'invite_guest' || action === 'approve_guest') && targetUserId && room.hostId === actorId) {
       if (!room.guestIds.includes(targetUserId)) room.guestIds.push(targetUserId);
+      room.guestRequests = (room.guestRequests || []).filter((id) => id !== targetUserId);
       pushNotification(db, {
         recipientId: targetUserId,
         actorId,
         type: 'live_invite',
         roomId: room.id,
-        text: `invited you to join LIVE as a guest in "${room.title}"`,
+        text:
+          action === 'approve_guest'
+            ? `approved your request to join LIVE "${room.title}"`
+            : `invited you to join LIVE as a guest in "${room.title}"`,
       });
+      realtimeHub.broadcastToRoom(room.id, { type: 'live:guest_update', roomId: room.id, guestIds: room.guestIds });
+    } else if (action === 'reject_guest' && targetUserId && room.hostId === actorId) {
+      room.guestRequests = (room.guestRequests || []).filter((id) => id !== targetUserId);
+    } else if (action === 'remove_guest' && targetUserId && room.hostId === actorId) {
+      room.guestIds = room.guestIds.filter((id) => id !== targetUserId);
       realtimeHub.broadcastToRoom(room.id, { type: 'live:guest_update', roomId: room.id, guestIds: room.guestIds });
     } else if (action === 'start_pk' && targetUserId && room.hostId === actorId) {
       room.pkOpponentId = targetUserId;
       room.pkHostScore = 0;
       room.pkOpponentScore = 0;
+      room.pkEndsAt = Date.now() + 3 * 60 * 1000;
+      pushNotification(db, {
+        recipientId: targetUserId,
+        actorId,
+        type: 'live_invite',
+        roomId: room.id,
+        text: `started a 3-minute LIVE PK Battle with you!`,
+      });
       realtimeHub.broadcastToRoom(room.id, {
         type: 'live:pk_update',
         roomId: room.id,
         pkOpponentId: targetUserId,
         pkHostScore: 0,
         pkOpponentScore: 0,
+        pkEndsAt: room.pkEndsAt,
+      });
+    } else if (action === 'end_pk' && room.hostId === actorId) {
+      room.pkOpponentId = null;
+      room.pkEndsAt = null;
+      realtimeHub.broadcastToRoom(room.id, {
+        type: 'live:pk_update',
+        roomId: room.id,
+        pkOpponentId: null,
+        pkHostScore: room.pkHostScore,
+        pkOpponentScore: room.pkOpponentScore,
+        pkEndsAt: null,
+      });
+    } else if (action === 'slow_mode') {
+      room.slowModeSec = Math.max(0, Math.min(60, Math.floor(Number(req.body?.seconds || 0))));
+      realtimeHub.broadcastToRoom(room.id, { type: 'live:settings', roomId: room.id, slowModeSec: room.slowModeSec });
+    } else if (action === 'toggle_comments') {
+      room.allowComments = req.body?.enabled !== false;
+      realtimeHub.broadcastToRoom(room.id, { type: 'live:settings', roomId: room.id, allowComments: room.allowComments });
+    } else if (action === 'toggle_gifts') {
+      room.allowGifts = req.body?.enabled !== false;
+      realtimeHub.broadcastToRoom(room.id, { type: 'live:settings', roomId: room.id, allowGifts: room.allowGifts });
+    } else if (action === 'set_words') {
+      room.blockedWords = Array.isArray(req.body?.words)
+        ? req.body.words.map((w: unknown) => String(w || '').trim().toLowerCase().slice(0, 32)).filter(Boolean).slice(0, 30)
+        : [];
+    } else if (action === 'set_goal' && room.hostId === actorId) {
+      room.goalTitle = String(req.body?.goalTitle || room.goalTitle || 'LIVE Goal').trim().slice(0, 40);
+      room.goalTarget = Math.max(1, Math.min(100000, Math.floor(Number(req.body?.goalTarget || 20))));
+      if (req.body?.goalUnit === 'gifts' || req.body?.goalUnit === 'coins' || req.body?.goalUnit === 'likes') {
+        room.goalUnit = req.body.goalUnit;
+      }
+      realtimeHub.broadcastToRoom(room.id, {
+        type: 'live:settings',
+        roomId: room.id,
+        goalTitle: room.goalTitle,
+        goalTarget: room.goalTarget,
+        goalUnit: room.goalUnit,
+        goalProgress: room.goalProgress,
       });
     } else {
       res.status(400).json({ ok: false, error: 'Unsupported moderation action.' });
@@ -515,14 +861,26 @@ export function registerSocialRoutes(app: Express): void {
       res.status(403).json({ ok: false, error: 'Only the host or an admin can end this stream.' });
       return;
     }
+    const endedAt = Date.now();
     room.status = 'ended';
-    room.endedAt = Date.now();
+    room.endedAt = endedAt;
     if (typeof req.body?.replayVideoId === 'string' && req.body.replayVideoId.trim()) {
       room.replayVideoId = req.body.replayVideoId.trim();
     }
+    const report = {
+      roomId: room.id,
+      durationSec: Math.max(1, Math.round((endedAt - room.createdAt) / 1000)),
+      totalViewers: Math.max(room.peakViewers || 1, (room.uniqueViewerIds || []).length),
+      peakViewers: room.peakViewers || 1,
+      totalLikes: room.likesCount || 0,
+      totalComments: room.totalComments || db.liveMessages.filter((m) => m.roomId === room.id && m.type === 'chat').length,
+      totalGiftsCoins: room.totalGiftsCoins || 0,
+      eligibleEarningsCoins: Math.floor(((room.totalGiftsCoins || 0) * db.settings.creatorSharePercent) / 100),
+      sharesCount: room.sharesCount || 0,
+    };
     saveDb(db);
-    realtimeHub.broadcastToRoom(room.id, { type: 'live:ended', roomId: room.id });
-    res.json({ ok: true, room });
+    realtimeHub.broadcastToRoom(room.id, { type: 'live:ended', roomId: room.id, report });
+    res.json({ ok: true, room, report });
   });
 
   // ── Real-Time Direct Messages (1-on-1, Groups, Requests, Media, Voice) ───

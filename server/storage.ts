@@ -12,6 +12,50 @@ export interface SocialLinks {
   x?: string;
 }
 
+export interface UserPreferences {
+  language: 'en' | 'sw';
+  autoPlayNext: boolean;
+  autoCaptions: boolean;
+  defaultQuality: 'auto' | 'high' | 'saver';
+  restrictedMode: boolean;
+  showOnlineStatus: boolean;
+  reducedMotion: boolean;
+  defaultAllowComments: boolean;
+  defaultAllowDuet: boolean;
+  defaultAllowStitch: boolean;
+  defaultAllowDownload: boolean;
+  commentFilterWords: string[];
+  notifyLikes: boolean;
+  notifyComments: boolean;
+  notifyFollows: boolean;
+  notifyMessages: boolean;
+  notifyLive: boolean;
+  notifyGifts: boolean;
+  giftSoundEffects: boolean;
+}
+
+export const DEFAULT_USER_PREFERENCES: UserPreferences = {
+  language: 'en',
+  autoPlayNext: true,
+  autoCaptions: false,
+  defaultQuality: 'auto',
+  restrictedMode: false,
+  showOnlineStatus: true,
+  reducedMotion: false,
+  defaultAllowComments: true,
+  defaultAllowDuet: true,
+  defaultAllowStitch: true,
+  defaultAllowDownload: true,
+  commentFilterWords: [],
+  notifyLikes: true,
+  notifyComments: true,
+  notifyFollows: true,
+  notifyMessages: true,
+  notifyLive: true,
+  notifyGifts: true,
+  giftSoundEffects: true,
+};
+
 export interface UserRecord {
   id: string;
   firebaseUid?: string | null;
@@ -34,6 +78,7 @@ export interface UserRecord {
   verified: boolean;
   privateAccount: boolean;
   allowMessages: 'everyone' | 'followers' | 'none';
+  preferences?: UserPreferences;
   profileVisits: number;
   coinBalance: number;
   creatorEarningsCoins: number;
@@ -157,10 +202,27 @@ export interface LiveRoomRecord {
   pkOpponentId: string | null;
   pkHostScore: number;
   pkOpponentScore: number;
+  pkEndsAt?: number | null;
   moderatorIds: string[];
   mutedUserIds: string[];
   blockedUserIds: string[];
   guestIds: string[];
+  guestRequests?: string[];
+  likesCount?: number;
+  sharesCount?: number;
+  totalComments?: number;
+  goalTitle?: string;
+  goalTarget?: number;
+  goalProgress?: number;
+  goalUnit?: 'gifts' | 'coins' | 'likes';
+  allowComments?: boolean;
+  allowGifts?: boolean;
+  allowGuests?: boolean;
+  allowPk?: boolean;
+  slowModeSec?: number;
+  blockedWords?: string[];
+  uniqueViewerIds?: string[];
+  supporterTotals?: Record<string, number>;
   peakViewers: number;
   totalGiftsCoins: number;
   replayVideoId: string | null;
@@ -277,7 +339,7 @@ export interface NotificationRecord {
 
 export interface ReportRecord {
   id: string;
-  targetType: 'video' | 'user' | 'conversation';
+  targetType: 'video' | 'user' | 'conversation' | 'live' | 'support';
   targetId: string;
   videoId?: string;
   reporterId: string;
@@ -363,15 +425,26 @@ export const AVATARS_DIR = path.join(UPLOADS_ROOT, 'avatars');
 export const COVERS_DIR = path.join(UPLOADS_ROOT, 'covers');
 export const STORIES_DIR = path.join(UPLOADS_ROOT, 'stories');
 export const MESSAGES_DIR = path.join(UPLOADS_ROOT, 'messages');
+export const CHUNKS_DIR = path.join(UPLOADS_ROOT, 'chunks');
 
 const DB_FILE = path.join(STORAGE_ROOT, 'db.json');
 const DB_BAK_FILE = `${DB_FILE}.bak`;
 
 const DEFAULT_GIFTS: GiftItemRecord[] = [
-  { id: 'gift_rose', name: 'Rose', icon: '🌹', coinCost: 10, animationType: 'sparkle', enabled: true },
+  { id: 'gift_rose', name: 'Rose', icon: '🌹', coinCost: 1, animationType: 'sparkle', enabled: true },
+  { id: 'gift_heart', name: 'Heart', icon: '❤️', coinCost: 5, animationType: 'sparkle', enabled: true },
+  { id: 'gift_hand', name: 'Wave', icon: '👋', coinCost: 15, animationType: 'sparkle', enabled: true },
+  { id: 'gift_perfume', name: 'Perfume', icon: '🧴', coinCost: 20, animationType: 'burst', enabled: true },
+  { id: 'gift_flower', name: 'Bouquet', icon: '💐', coinCost: 30, animationType: 'burst', enabled: true },
   { id: 'gift_flame', name: 'Flame', icon: '🔥', coinCost: 50, animationType: 'burst', enabled: true },
-  { id: 'gift_crown', name: 'Crown', icon: '👑', coinCost: 250, animationType: 'crown', enabled: true },
-  { id: 'gift_rocket', name: 'Rocket', icon: '🚀', coinCost: 1000, animationType: 'rocket', enabled: true },
+  { id: 'gift_crown', name: 'Crown', icon: '👑', coinCost: 100, animationType: 'crown', enabled: true },
+  { id: 'gift_diamond', name: 'Diamond', icon: '💎', coinCost: 199, animationType: 'crown', enabled: true },
+  { id: 'gift_rocket', name: 'Rocket', icon: '🚀', coinCost: 500, animationType: 'rocket', enabled: true },
+  { id: 'gift_lion', name: 'Lion', icon: '🦁', coinCost: 1000, animationType: 'rocket', enabled: true },
+  { id: 'gift_car', name: 'Luxury Car', icon: '🏎️', coinCost: 1500, animationType: 'rocket', enabled: true },
+  { id: 'gift_galaxy', name: 'Galaxy', icon: '🌌', coinCost: 2500, animationType: 'rocket', enabled: true },
+  { id: 'gift_castle', name: 'Castle', icon: '🏰', coinCost: 5000, animationType: 'crown', enabled: true },
+  { id: 'gift_universe', name: 'Universe', icon: '🪐', coinCost: 9999, animationType: 'rocket', enabled: true },
 ];
 
 const DEFAULT_SETTINGS: PlatformSettings = {
@@ -391,6 +464,7 @@ export function ensureStorageDirectories(): void {
     COVERS_DIR,
     STORIES_DIR,
     MESSAGES_DIR,
+    CHUNKS_DIR,
   ]) {
     fs.mkdirSync(dir, { recursive: true });
   }
@@ -451,6 +525,13 @@ function normalizeUser(u: Partial<UserRecord>): UserRecord {
     verified: Boolean(u.verified),
     privateAccount: Boolean(u.privateAccount),
     allowMessages: u.allowMessages || 'everyone',
+    preferences: {
+      ...DEFAULT_USER_PREFERENCES,
+      ...(u.preferences && typeof u.preferences === 'object' ? u.preferences : {}),
+      commentFilterWords: Array.isArray(u.preferences?.commentFilterWords)
+        ? u.preferences!.commentFilterWords.map((w) => String(w).trim().toLowerCase()).filter(Boolean).slice(0, 50)
+        : [],
+    },
     profileVisits: Number(u.profileVisits || 0),
     coinBalance: Math.max(0, Math.floor(Number(u.coinBalance || 0))),
     creatorEarningsCoins: Math.max(0, Math.floor(Number(u.creatorEarningsCoins || 0))),
@@ -536,11 +617,41 @@ function normalizeDb(raw: Partial<PlatformDatabase> | null | undefined): Platfor
     mutes: Array.isArray(raw.mutes) ? raw.mutes : [],
     searchHistory: Array.isArray(raw.searchHistory) ? raw.searchHistory : [],
     stories: Array.isArray(raw.stories) ? raw.stories : [],
-    liveRooms: Array.isArray(raw.liveRooms) ? raw.liveRooms : [],
+    liveRooms: Array.isArray(raw.liveRooms)
+      ? raw.liveRooms.map((r) => ({
+          ...r,
+          likesCount: Number(r.likesCount || 0),
+          sharesCount: Number(r.sharesCount || 0),
+          totalComments: Number(r.totalComments || 0),
+          goalTitle: String(r.goalTitle || 'LIVE Goal'),
+          goalTarget: Math.max(1, Number(r.goalTarget || 20)),
+          goalProgress: Math.max(0, Number(r.goalProgress || 0)),
+          goalUnit: r.goalUnit === 'coins' || r.goalUnit === 'likes' ? r.goalUnit : 'gifts',
+          allowComments: r.allowComments !== false,
+          allowGifts: r.allowGifts !== false,
+          allowGuests: r.allowGuests !== false,
+          allowPk: r.allowPk !== false,
+          slowModeSec: Math.max(0, Number(r.slowModeSec || 0)),
+          blockedWords: Array.isArray(r.blockedWords) ? r.blockedWords : [],
+          guestRequests: Array.isArray(r.guestRequests) ? r.guestRequests : [],
+          uniqueViewerIds: Array.isArray(r.uniqueViewerIds) ? r.uniqueViewerIds : [],
+          supporterTotals: r.supporterTotals && typeof r.supporterTotals === 'object' ? r.supporterTotals : {},
+          pkEndsAt: r.pkEndsAt ?? null,
+        }))
+      : [],
     liveMessages: Array.isArray(raw.liveMessages) ? raw.liveMessages : [],
     conversations: Array.isArray(raw.conversations) ? raw.conversations : [],
     directMessages: Array.isArray(raw.directMessages) ? raw.directMessages : [],
-    gifts: Array.isArray(raw.gifts) && raw.gifts.length > 0 ? raw.gifts : [...DEFAULT_GIFTS],
+    gifts: (() => {
+      const existing = Array.isArray(raw.gifts) ? raw.gifts : [];
+      const byId = new Map(existing.map((g) => [g.id, g]));
+      for (const def of DEFAULT_GIFTS) {
+        if (!byId.has(def.id)) {
+          existing.push({ ...def });
+        }
+      }
+      return existing.length > 0 ? existing : [...DEFAULT_GIFTS];
+    })(),
     transactions: Array.isArray(raw.transactions) ? raw.transactions : [],
     payoutRequests: Array.isArray(raw.payoutRequests) ? raw.payoutRequests : [],
     notifications: Array.isArray(raw.notifications) ? raw.notifications : [],

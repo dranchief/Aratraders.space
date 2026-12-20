@@ -5,18 +5,22 @@ import type {
   DirectMessageItem,
   GiftItem,
   HashtagStat,
+  LiveEndReport,
   LiveMessageItem,
   LiveRoomItem,
+  LiveViewerItem,
   NotificationItem,
   PayoutRequestItem,
   PublicUser,
   SessionInfo,
   SocialLinks,
   StoryItem,
+  UserPreferences,
   UserRole,
   VideoItem,
   WalletTransaction,
 } from '../types';
+import { compressImageFile } from './media';
 
 let memoryBearerToken: string | null = null;
 
@@ -302,9 +306,14 @@ export const api = {
       body: payload,
     }),
 
-  uploadAvatar: (file: File) => {
+  uploadAvatar: async (file: File) => {
+    const optimized = await compressImageFile(file, {
+      maxDimension: 512,
+      quality: 0.85,
+      outputName: 'avatar',
+    });
     const fd = new FormData();
-    fd.append('avatar', file, file.name);
+    fd.append('avatar', optimized, optimized.name);
     return apiRequest<{ ok: true; user: PublicUser }>('/api/users/me/avatar', {
       method: 'POST',
       body: fd,
@@ -312,9 +321,14 @@ export const api = {
     });
   },
 
-  uploadCover: (file: File) => {
+  uploadCover: async (file: File) => {
+    const optimized = await compressImageFile(file, {
+      maxDimension: 1280,
+      quality: 0.84,
+      outputName: 'cover',
+    });
     const fd = new FormData();
-    fd.append('cover', file, file.name);
+    fd.append('cover', optimized, optimized.name);
     return apiRequest<{ ok: true; user: PublicUser }>('/api/users/me/cover', {
       method: 'POST',
       body: fd,
@@ -324,6 +338,29 @@ export const api = {
 
   getBlockedAndMuted: () =>
     apiRequest<{ ok: true; blocked: PublicUser[]; muted: PublicUser[] }>('/api/users/me/blocked'),
+  getUserSettings: () =>
+    apiRequest<{
+      ok: true;
+      preferences: UserPreferences;
+      privateAccount: boolean;
+      allowMessages: 'everyone' | 'followers' | 'none';
+    }>('/api/users/me/settings'),
+  updateUserSettings: (
+    payload: Partial<UserPreferences> & {
+      privateAccount?: boolean;
+      allowMessages?: 'everyone' | 'followers' | 'none';
+    }
+  ) =>
+    apiRequest<{ ok: true; preferences: UserPreferences; user: PublicUser }>('/api/users/me/settings', {
+      method: 'PATCH',
+      body: payload,
+    }),
+  exportMyData: () => apiRequest<{ ok: true; data: Record<string, unknown> }>('/api/users/me/export'),
+  reportSupportProblem: (category: string, details: string) =>
+    apiRequest<{ ok: true; reportId: string }>('/api/support/report-problem', {
+      method: 'POST',
+      body: { category, details },
+    }),
   toggleFollow: (userId: string) =>
     apiRequest<{ ok: true; following: boolean; followersCount: number }>(
       `/api/users/${encodeURIComponent(userId)}/follow`,
@@ -387,25 +424,86 @@ export const api = {
   // ── Live Streaming ────────────────────────────────────────────────────────
   getLiveRooms: (includeEnded = false) =>
     apiRequest<{ ok: true; rooms: LiveRoomItem[] }>(`/api/live${includeEnded ? '?includeEnded=1' : ''}`),
-  startLiveRoom: (payload: { title: string; category: string }) =>
-    apiRequest<{ ok: true; room: LiveRoomItem }>('/api/live/start', { method: 'POST', body: payload }),
-  getLiveMessages: (roomId: string) =>
-    apiRequest<{ ok: true; messages: LiveMessageItem[] }>(`/api/live/${encodeURIComponent(roomId)}/messages`),
-  sendLiveMessage: (roomId: string, text: string) =>
-    apiRequest<{ ok: true; message: LiveMessageItem }>(`/api/live/${encodeURIComponent(roomId)}/messages`, {
+  startLiveRoom: (payload: {
+    title: string;
+    category: string;
+    goalTitle?: string;
+    goalTarget?: number;
+    goalUnit?: 'gifts' | 'coins' | 'likes';
+    allowComments?: boolean;
+    allowGifts?: boolean;
+    allowGuests?: boolean;
+    allowPk?: boolean;
+    slowModeSec?: number;
+    blockedWords?: string[];
+  }) => apiRequest<{ ok: true; room: LiveRoomItem }>('/api/live/start', { method: 'POST', body: payload }),
+  getLiveViewers: (roomId: string) =>
+    apiRequest<{
+      ok: true;
+      viewerCount: number;
+      viewers: LiveViewerItem[];
+      topSupporters: Array<{ rank: number; coins: number; user: PublicUser }>;
+      dailyRanking: Array<{ rank: number; points: number; user: PublicUser }>;
+      guestRequests: PublicUser[];
+      activeGuests: PublicUser[];
+    }>(`/api/live/${encodeURIComponent(roomId)}/viewers`),
+  likeLiveRoom: (roomId: string, count = 1) =>
+    apiRequest<{ ok: true; likesCount: number; goalProgress: number }>(
+      `/api/live/${encodeURIComponent(roomId)}/like`,
+      { method: 'POST', body: { count } }
+    ),
+  shareLiveRoom: (roomId: string) =>
+    apiRequest<{ ok: true; sharesCount: number }>(`/api/live/${encodeURIComponent(roomId)}/share`, {
       method: 'POST',
-      body: { text },
     }),
-  moderateLiveRoom: (roomId: string, payload: { action: string; targetUserId?: string; text?: string }) =>
+  requestLiveGuest: (roomId: string) =>
+    apiRequest<{ ok: true; requested: boolean }>(
+      `/api/live/${encodeURIComponent(roomId)}/guest-request`,
+      { method: 'POST' }
+    ),
+  reportLiveRoom: (roomId: string, reason: string) =>
+    apiRequest<{ ok: true }>(`/api/live/${encodeURIComponent(roomId)}/report`, {
+      method: 'POST',
+      body: { reason },
+    }),
+  getLiveMessages: (roomId: string) =>
+    apiRequest<{ ok: true; messages: Array<LiveMessageItem & { supporterRank?: number | null }> }>(
+      `/api/live/${encodeURIComponent(roomId)}/messages`
+    ),
+  sendLiveMessage: (roomId: string, text: string) =>
+    apiRequest<{ ok: true; message: LiveMessageItem & { supporterRank?: number | null } }>(
+      `/api/live/${encodeURIComponent(roomId)}/messages`,
+      {
+        method: 'POST',
+        body: { text },
+      }
+    ),
+  moderateLiveRoom: (
+    roomId: string,
+    payload: {
+      action: string;
+      targetUserId?: string;
+      text?: string;
+      seconds?: number;
+      enabled?: boolean;
+      words?: string[];
+      goalTitle?: string;
+      goalTarget?: number;
+      goalUnit?: 'gifts' | 'coins' | 'likes';
+    }
+  ) =>
     apiRequest<{ ok: true; room: LiveRoomItem }>(`/api/live/${encodeURIComponent(roomId)}/moderate`, {
       method: 'POST',
       body: payload,
     }),
   endLiveRoom: (roomId: string, replayVideoId?: string) =>
-    apiRequest<{ ok: true; room: LiveRoomItem }>(`/api/live/${encodeURIComponent(roomId)}/end`, {
-      method: 'POST',
-      body: { replayVideoId },
-    }),
+    apiRequest<{ ok: true; room: LiveRoomItem; report?: LiveEndReport }>(
+      `/api/live/${encodeURIComponent(roomId)}/end`,
+      {
+        method: 'POST',
+        body: { replayVideoId },
+      }
+    ),
 
   // ── Direct Messages ───────────────────────────────────────────────────────
   getConversations: () =>
@@ -464,8 +562,22 @@ export const api = {
       method: 'POST',
       body: { packId, paymentReference },
     }),
-  sendGift: (payload: { giftId: string; recipientId: string; roomId?: string; videoId?: string; quantity?: number }) =>
-    apiRequest<{ ok: true; coinBalance: number }>('/api/gifts/send', { method: 'POST', body: payload }),
+  sendGift: (payload: {
+    giftId: string;
+    recipientId: string;
+    roomId?: string;
+    videoId?: string;
+    quantity?: number;
+    idempotencyKey?: string;
+  }) =>
+    apiRequest<{ ok: true; coinBalance: number }>('/api/gifts/send', {
+      method: 'POST',
+      body: {
+        ...payload,
+        idempotencyKey:
+          payload.idempotencyKey || `g_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`,
+      },
+    }),
   getGiftRankings: () =>
     apiRequest<{ ok: true; rankings: Array<{ user: PublicUser; coinsEarned: number }> }>('/api/gifts/rankings'),
 
@@ -621,42 +733,118 @@ export const api = {
     newAnnouncement?: { title: string; body: string };
   }) => apiRequest<{ ok: true }>('/api/admin/settings', { method: 'PATCH', body: payload }),
 
-  // ── Video Upload with Progress ────────────────────────────────────────────
-  uploadVideoWithProgress: (
+  // ── Resumable Chunked Video Upload with Live Progress & Auto-Retry ───────
+  uploadVideoWithProgress: async (
     formData: FormData,
     onProgress: (pct: number) => void
-  ): Promise<{ ok: true; video: VideoItem }> =>
-    new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/videos/upload', true);
-      xhr.withCredentials = true;
-      xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
-      if (memoryBearerToken) {
-        xhr.setRequestHeader('Authorization', `Bearer ${memoryBearerToken}`);
-      }
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable && ev.total > 0) {
-          onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+  ): Promise<{ ok: true; video: VideoItem }> => {
+    const videoEntry = formData.get('video');
+    if (!(videoEntry instanceof Blob)) {
+      throw new Error('Select or record a video file before posting.');
+    }
+
+    const CHUNK_SIZE = Math.floor(1.2 * 1024 * 1024); // 1.2 MB — safe on cPanel Apache/LiteSpeed & fast on 5G
+    const totalSize = videoEntry.size;
+    const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
+    const mimeType = (videoEntry.type || 'video/mp4').split(';')[0].trim().toLowerCase();
+
+    onProgress(1);
+    const initRes = await apiRequest<{ ok: true; uploadId: string }>('/api/videos/upload/init', {
+      method: 'POST',
+      body: { mimeType, totalSize, totalChunks },
+    });
+
+    const uploadId = initRes.uploadId;
+    let uploadedBytes = 0;
+
+    const uploadSingleChunk = (chunkIndex: number, blob: Blob): Promise<void> =>
+      new Promise((resolve, reject) => {
+        const chunkFd = new FormData();
+        chunkFd.append('uploadId', uploadId);
+        chunkFd.append('chunkIndex', String(chunkIndex));
+        chunkFd.append('chunk', blob, `chunk_${chunkIndex}.part`);
+
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/videos/upload/chunk', true);
+        xhr.withCredentials = true;
+        xhr.timeout = 45000;
+        xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+        if (memoryBearerToken) {
+          xhr.setRequestHeader('Authorization', `Bearer ${memoryBearerToken}`);
         }
-      };
-      xhr.onload = () => {
-        try {
-          const parsed = JSON.parse(xhr.responseText || '{}') as {
-            ok?: boolean;
-            error?: string;
-            video?: VideoItem;
-          };
-          if (xhr.status >= 200 && xhr.status < 300 && parsed.ok && parsed.video) {
-            onProgress(100);
-            resolve({ ok: true, video: parsed.video });
-          } else {
-            reject(new Error(parsed.error || `Upload failed (${xhr.status})`));
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable) {
+            const currentTotal = uploadedBytes + ev.loaded;
+            const pct = Math.min(95, Math.max(2, Math.round((currentTotal / totalSize) * 95)));
+            onProgress(pct);
           }
-        } catch {
-          reject(new Error('Invalid server response during upload.'));
+        };
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve();
+            return;
+          }
+          try {
+            const parsed = JSON.parse(xhr.responseText || '{}') as { error?: string };
+            reject(new Error(parsed.error || `Chunk ${chunkIndex + 1} failed (${xhr.status})`));
+          } catch {
+            reject(new Error(`Chunk ${chunkIndex + 1} failed (${xhr.status})`));
+          }
+        };
+        xhr.onerror = () => reject(new Error('Network interrupted during chunk upload.'));
+        xhr.ontimeout = () => reject(new Error('Chunk upload timed out.'));
+        xhr.send(chunkFd);
+      });
+
+    for (let i = 0; i < totalChunks; i++) {
+      const start = i * CHUNK_SIZE;
+      const end = Math.min(totalSize, start + CHUNK_SIZE);
+      const slice = videoEntry.slice(start, end);
+
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await uploadSingleChunk(i, slice);
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+          }
         }
-      };
-      xhr.onerror = () => reject(new Error('Network error while uploading video.'));
-      xhr.send(formData);
-    }),
+      }
+      if (lastErr) {
+        throw lastErr instanceof Error ? lastErr : new Error('Video upload failed. Please try again.');
+      }
+      uploadedBytes += slice.size;
+      onProgress(Math.min(96, Math.round((uploadedBytes / totalSize) * 95)));
+    }
+
+    // Complete upload with metadata + optional compressed poster
+    const completeFd = new FormData();
+    completeFd.append('uploadId', uploadId);
+    for (const [key, value] of formData.entries()) {
+      if (key === 'video') continue;
+      if (key === 'poster' && value instanceof File) {
+        const compressedPoster = await compressImageFile(value, {
+          maxDimension: 960,
+          quality: 0.82,
+          outputName: 'poster',
+        });
+        completeFd.append('poster', compressedPoster, compressedPoster.name);
+      } else {
+        completeFd.append(key, value);
+      }
+    }
+
+    onProgress(98);
+    const completeRes = await apiRequest<{ ok: true; video: VideoItem }>('/api/videos/upload/complete', {
+      method: 'POST',
+      body: completeFd,
+      isFormData: true,
+    });
+    onProgress(100);
+    return completeRes;
+  },
 };

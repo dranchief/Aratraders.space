@@ -691,11 +691,11 @@ function VideoSlide({
         {/* TikTok-style Bottom Share & Actions Sheet */}
         {shareSheetOpen && (
           <div
-            className="absolute inset-0 z-30 bg-black/60 backdrop-blur-[2px] flex items-end"
+            className="fixed inset-0 z-[60] bg-black/60 backdrop-blur-[2px] flex items-end justify-center"
             onClick={() => setShareSheetOpen(false)}
           >
             <div
-              className="w-full rounded-t-3xl bg-[#16171b] text-white p-5 space-y-4 border-t border-white/10"
+              className="w-full max-w-lg rounded-t-3xl bg-[#16171b] text-white p-5 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] space-y-4 border-t border-white/10 max-h-[82dvh] overflow-y-auto"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="w-10 h-1 bg-white/25 rounded-full mx-auto -mt-1" />
@@ -881,11 +881,11 @@ function VideoSlide({
         {/* Gift Bottom Sheet */}
         {giftOpen && (
           <div
-            className="absolute inset-0 z-30 bg-black/65 flex items-end"
+            className="fixed inset-0 z-[60] bg-black/65 flex items-end justify-center"
             onClick={() => setGiftOpen(false)}
           >
             <div
-              className="w-full rounded-t-3xl bg-[#16171b] text-white p-4 space-y-3 border-t border-white/10"
+              className="w-full max-w-lg rounded-t-3xl bg-[#16171b] text-white p-4 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] space-y-3 border-t border-white/10"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between">
@@ -936,7 +936,7 @@ function VideoSlide({
 
         {/* Delete Confirmation */}
         {confirmDelete && (
-          <div className="absolute inset-0 z-30 bg-black/80 backdrop-blur-sm flex items-center justify-center p-6">
+          <div className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-6">
             <div className="w-full max-w-xs bg-[#16171b] border border-white/10 rounded-2xl p-5 space-y-4 text-center text-white">
               <h4 className="text-base font-semibold">Delete this video?</h4>
               <p className="text-xs text-white/65">
@@ -964,7 +964,7 @@ function VideoSlide({
 
         {/* Report Video Overlay */}
         {reporting && (
-          <div className="absolute inset-0 z-30 bg-black/80 backdrop-blur-sm flex items-center justify-center p-6">
+          <div className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-6">
             <form
               onSubmit={handleReportSubmit}
               className="w-full max-w-xs bg-[#16171b] border border-white/10 rounded-2xl p-5 space-y-3 text-white"

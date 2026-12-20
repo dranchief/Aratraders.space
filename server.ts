@@ -29,7 +29,9 @@ import { registerEconomyAndAdminRoutes } from './server/routes/economy-admin.ts'
 import { pushNotification, registerSocialRoutes } from './server/routes/social.ts';
 import {
   AVATARS_DIR,
+  CHUNKS_DIR,
   COVERS_DIR,
+  DEFAULT_USER_PREFERENCES,
   MESSAGES_DIR,
   POSTERS_DIR,
   STORIES_DIR,
@@ -872,6 +874,157 @@ async function startServer() {
     res.json({ ok: true, blocked, muted });
   });
 
+  app.get('/api/users/me/settings', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const user = db.users.find((u) => u.id === req.authUser!.id);
+    if (!user) {
+      res.status(404).json({ ok: false, error: 'Account not found.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      preferences: { ...DEFAULT_USER_PREFERENCES, ...(user.preferences || {}) },
+      privateAccount: user.privateAccount,
+      allowMessages: user.allowMessages,
+    });
+  });
+
+  app.patch('/api/users/me/settings', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const user = db.users.find((u) => u.id === req.authUser!.id);
+    if (!user) {
+      res.status(404).json({ ok: false, error: 'Account not found.' });
+      return;
+    }
+    const current = { ...DEFAULT_USER_PREFERENCES, ...(user.preferences || {}) };
+    const body = (req.body || {}) as Record<string, unknown>;
+
+    if (body.language === 'en' || body.language === 'sw') current.language = body.language;
+    if (typeof body.autoPlayNext === 'boolean') current.autoPlayNext = body.autoPlayNext;
+    if (typeof body.autoCaptions === 'boolean') current.autoCaptions = body.autoCaptions;
+    if (body.defaultQuality === 'auto' || body.defaultQuality === 'high' || body.defaultQuality === 'saver') {
+      current.defaultQuality = body.defaultQuality;
+    }
+    if (typeof body.restrictedMode === 'boolean') current.restrictedMode = body.restrictedMode;
+    if (typeof body.showOnlineStatus === 'boolean') current.showOnlineStatus = body.showOnlineStatus;
+    if (typeof body.reducedMotion === 'boolean') current.reducedMotion = body.reducedMotion;
+    if (typeof body.defaultAllowComments === 'boolean') current.defaultAllowComments = body.defaultAllowComments;
+    if (typeof body.defaultAllowDuet === 'boolean') current.defaultAllowDuet = body.defaultAllowDuet;
+    if (typeof body.defaultAllowStitch === 'boolean') current.defaultAllowStitch = body.defaultAllowStitch;
+    if (typeof body.defaultAllowDownload === 'boolean') current.defaultAllowDownload = body.defaultAllowDownload;
+    if (typeof body.notifyLikes === 'boolean') current.notifyLikes = body.notifyLikes;
+    if (typeof body.notifyComments === 'boolean') current.notifyComments = body.notifyComments;
+    if (typeof body.notifyFollows === 'boolean') current.notifyFollows = body.notifyFollows;
+    if (typeof body.notifyMessages === 'boolean') current.notifyMessages = body.notifyMessages;
+    if (typeof body.notifyLive === 'boolean') current.notifyLive = body.notifyLive;
+    if (typeof body.notifyGifts === 'boolean') current.notifyGifts = body.notifyGifts;
+    if (typeof body.giftSoundEffects === 'boolean') current.giftSoundEffects = body.giftSoundEffects;
+    if (Array.isArray(body.commentFilterWords)) {
+      current.commentFilterWords = Array.from(
+        new Set(
+          body.commentFilterWords
+            .map((w) => String(w || '').trim().toLowerCase().slice(0, 40))
+            .filter(Boolean)
+        )
+      ).slice(0, 50);
+    }
+
+    if (typeof body.privateAccount === 'boolean') user.privateAccount = body.privateAccount;
+    if (body.allowMessages === 'everyone' || body.allowMessages === 'followers' || body.allowMessages === 'none') {
+      user.allowMessages = body.allowMessages;
+    }
+
+    user.preferences = current;
+    saveDb(db);
+    res.json({
+      ok: true,
+      preferences: current,
+      user: toPublicUser(db, user, user.id, realtimeHub.getOnlineUserIds()),
+    });
+  });
+
+  app.get('/api/users/me/export', requireAuth, rateLimitMiddleware('data_export', 5), (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const uid = req.authUser!.id;
+    const user = db.users.find((u) => u.id === uid);
+    if (!user) {
+      res.status(404).json({ ok: false, error: 'Account not found.' });
+      return;
+    }
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      platform: 'ARATRADERS',
+      account: {
+        id: user.id,
+        username: user.username,
+        displayName: user.displayName,
+        email: user.email,
+        phone: user.phone || null,
+        bio: user.bio,
+        verified: user.verified,
+        role: user.role,
+        privateAccount: user.privateAccount,
+        allowMessages: user.allowMessages,
+        coinBalance: user.coinBalance,
+        creatorEarningsCoins: user.creatorEarningsCoins,
+        preferences: { ...DEFAULT_USER_PREFERENCES, ...(user.preferences || {}) },
+        createdAt: user.createdAt,
+      },
+      videos: db.videos.filter((v) => v.authorId === uid).map((v) => ({
+        id: v.id,
+        caption: v.caption,
+        category: v.category,
+        visibility: v.visibility,
+        status: v.status,
+        viewsCount: v.viewsCount,
+        createdAt: v.createdAt,
+      })),
+      transactions: db.transactions.filter((t) => t.userId === uid),
+      payoutRequests: db.payoutRequests.filter((p) => p.creatorId === uid),
+      sessions: db.sessions
+        .filter((s) => s.userId === uid)
+        .map((s) => ({
+          id: s.id,
+          deviceLabel: s.deviceLabel,
+          ip: s.ip,
+          createdAt: s.createdAt,
+          lastActiveAt: s.lastActiveAt,
+        })),
+    };
+    res.setHeader('Content-Disposition', `attachment; filename="aratraders-data-${user.username}.json"`);
+    res.json({ ok: true, data: payload });
+  });
+
+  app.post('/api/support/report-problem', requireAuth, rateLimitMiddleware('support_report', 8), (req: AuthenticatedRequest, res: Response) => {
+    const category = String(req.body?.category || 'General').trim().slice(0, 40);
+    const details = String(req.body?.details || '').trim().slice(0, 600);
+    if (details.length < 5) {
+      res.status(400).json({ ok: false, error: 'Please describe the issue in at least 5 characters.' });
+      return;
+    }
+    const db = loadDb();
+    const report = {
+      id: generateId('rep'),
+      targetType: 'support' as const,
+      targetId: category,
+      reporterId: req.authUser!.id,
+      reason: `[${category}] ${details}`,
+      status: 'open' as const,
+      createdAt: Date.now(),
+    };
+    db.reports.unshift(report);
+    appendAuditLog(db, {
+      actorId: req.authUser!.id,
+      action: 'support_report_created',
+      targetType: 'support',
+      targetId: report.id,
+      details: report.reason.slice(0, 140),
+      ip: getClientIp(req),
+    });
+    saveDb(db);
+    res.status(201).json({ ok: true, reportId: report.id });
+  });
+
   app.post('/api/users/:id/block', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const targetId = String(req.params.id || '').trim();
     const actorId = req.authUser!.id;
@@ -1088,6 +1241,303 @@ async function startServer() {
     }
     res.json({ ok: true, video: hydrateVideo(db, video, viewerId, realtimeHub.getOnlineUserIds()) });
   });
+
+  // ── Resumable Chunked Video Upload (cPanel / 5G Safe: ~1.5 MB per request) ──
+  const chunkUploadSessions = new Map<
+    string,
+    {
+      uploadId: string;
+      userId: string;
+      mimeType: string;
+      ext: string;
+      totalSize: number;
+      totalChunks: number;
+      receivedChunks: Set<number>;
+      createdAt: number;
+    }
+  >();
+  const SAFE_UPLOAD_ID_RE = /^up_[a-z0-9_]{8,48}$/;
+  const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+
+  const chunkMulter = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: MAX_CHUNK_BYTES, files: 1 },
+  });
+
+  function cleanupStaleChunkSessions(): void {
+    const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+    for (const [id, sess] of chunkUploadSessions.entries()) {
+      if (sess.createdAt < cutoff) {
+        chunkUploadSessions.delete(id);
+        const dir = path.resolve(CHUNKS_DIR, id);
+        if (dir.startsWith(CHUNKS_DIR + path.sep)) {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    }
+  }
+
+  app.post(
+    '/api/videos/upload/init',
+    requireAuth,
+    rateLimitMiddleware('video_upload_init', 30),
+    (req: AuthenticatedRequest, res: Response) => {
+      cleanupStaleChunkSessions();
+      const rawMime = String(req.body?.mimeType || 'video/mp4').split(';')[0].trim().toLowerCase();
+      const ext = ALLOWED_VIDEO_MIMES[rawMime];
+      if (!ext) {
+        res.status(400).json({ ok: false, error: 'Unsupported video format. Use MP4, WebM, or MOV.' });
+        return;
+      }
+      const totalSize = Math.floor(Number(req.body?.totalSize || 0));
+      const totalChunks = Math.floor(Number(req.body?.totalChunks || 0));
+      if (totalSize <= 0 || totalSize > MAX_VIDEO_BYTES) {
+        res.status(400).json({
+          ok: false,
+          error: `Video size must be between 1 byte and ${MAX_VIDEO_MB} MB.`,
+        });
+        return;
+      }
+      if (totalChunks < 1 || totalChunks > 250) {
+        res.status(400).json({ ok: false, error: 'Invalid chunk count for video upload.' });
+        return;
+      }
+
+      ensureStorageDirectories();
+      const uploadId = `up_${Date.now().toString(36)}_${crypto.randomBytes(8).toString('hex')}`;
+      const sessionDir = path.resolve(CHUNKS_DIR, uploadId);
+      if (!sessionDir.startsWith(CHUNKS_DIR + path.sep)) {
+        res.status(400).json({ ok: false, error: 'Invalid upload directory.' });
+        return;
+      }
+      fs.mkdirSync(sessionDir, { recursive: true });
+      chunkUploadSessions.set(uploadId, {
+        uploadId,
+        userId: req.authUser!.id,
+        mimeType: rawMime,
+        ext,
+        totalSize,
+        totalChunks,
+        receivedChunks: new Set<number>(),
+        createdAt: Date.now(),
+      });
+      res.status(201).json({ ok: true, uploadId, chunkSizeLimit: MAX_CHUNK_BYTES });
+    }
+  );
+
+  app.post(
+    '/api/videos/upload/chunk',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      chunkMulter.single('chunk')(req, res, (err) => {
+        if (err) {
+          res.status(400).json({
+            ok: false,
+            error: err instanceof Error ? err.message : 'Chunk upload failed.',
+          });
+          return;
+        }
+        const uploadId = String(req.body?.uploadId || req.query.uploadId || '').trim();
+        const chunkIndex = Number.parseInt(String(req.body?.chunkIndex ?? req.query.chunkIndex ?? '-1'), 10);
+        if (!SAFE_UPLOAD_ID_RE.test(uploadId)) {
+          res.status(400).json({ ok: false, error: 'Invalid upload session ID.' });
+          return;
+        }
+        const sess = chunkUploadSessions.get(uploadId);
+        if (!sess || sess.userId !== req.authUser!.id) {
+          res.status(404).json({ ok: false, error: 'Upload session expired or not found.' });
+          return;
+        }
+        if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= sess.totalChunks) {
+          res.status(400).json({ ok: false, error: 'Invalid chunk index.' });
+          return;
+        }
+        if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+          res.status(400).json({ ok: false, error: 'Missing chunk payload.' });
+          return;
+        }
+        const sessionDir = path.resolve(CHUNKS_DIR, uploadId);
+        const partPath = path.resolve(sessionDir, `${String(chunkIndex).padStart(5, '0')}.part`);
+        if (!partPath.startsWith(sessionDir + path.sep)) {
+          res.status(400).json({ ok: false, error: 'Invalid chunk path.' });
+          return;
+        }
+        fs.writeFileSync(partPath, req.file.buffer);
+        sess.receivedChunks.add(chunkIndex);
+        res.json({
+          ok: true,
+          chunkIndex,
+          receivedCount: sess.receivedChunks.size,
+          totalChunks: sess.totalChunks,
+        });
+      });
+    }
+  );
+
+  app.post(
+    '/api/videos/upload/complete',
+    requireAuth,
+    rateLimitMiddleware('video_upload_complete', 20),
+    (req: AuthenticatedRequest, res: Response) => {
+      chunkMulter.single('poster')(req, res, async (err) => {
+        if (err) {
+          res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Invalid poster.' });
+          return;
+        }
+        const uploadId = String(req.body?.uploadId || '').trim();
+        if (!SAFE_UPLOAD_ID_RE.test(uploadId)) {
+          res.status(400).json({ ok: false, error: 'Invalid upload session ID.' });
+          return;
+        }
+        const sess = chunkUploadSessions.get(uploadId);
+        if (!sess || sess.userId !== req.authUser!.id) {
+          res.status(404).json({ ok: false, error: 'Upload session not found or expired.' });
+          return;
+        }
+        const sessionDir = path.resolve(CHUNKS_DIR, uploadId);
+        if (!sessionDir.startsWith(CHUNKS_DIR + path.sep)) {
+          res.status(400).json({ ok: false, error: 'Invalid session path.' });
+          return;
+        }
+        for (let i = 0; i < sess.totalChunks; i++) {
+          const partPath = path.resolve(sessionDir, `${String(i).padStart(5, '0')}.part`);
+          if (!fs.existsSync(partPath)) {
+            res.status(400).json({ ok: false, error: `Missing chunk ${i + 1} of ${sess.totalChunks}.` });
+            return;
+          }
+        }
+
+        ensureStorageDirectories();
+        const videoFilename = `vid_${Date.now().toString(36)}_${crypto.randomBytes(8).toString('hex')}${sess.ext}`;
+        const finalVideoPath = path.resolve(VIDEOS_DIR, videoFilename);
+        if (!finalVideoPath.startsWith(VIDEOS_DIR + path.sep)) {
+          res.status(500).json({ ok: false, error: 'Failed to resolve output path.' });
+          return;
+        }
+
+        let assembledBytes = 0;
+        try {
+          const writeStream = fs.createWriteStream(finalVideoPath);
+          for (let i = 0; i < sess.totalChunks; i++) {
+            const partPath = path.resolve(sessionDir, `${String(i).padStart(5, '0')}.part`);
+            const buf = fs.readFileSync(partPath);
+            assembledBytes += buf.length;
+            if (assembledBytes > MAX_VIDEO_BYTES) {
+              writeStream.destroy();
+              safeDeleteMediaFile(VIDEOS_DIR, videoFilename);
+              fs.rmSync(sessionDir, { recursive: true, force: true });
+              chunkUploadSessions.delete(uploadId);
+              res.status(400).json({ ok: false, error: `Video exceeds ${MAX_VIDEO_MB} MB limit.` });
+              return;
+            }
+            if (!writeStream.write(buf)) {
+              await new Promise<void>((resolve) => writeStream.once('drain', resolve));
+            }
+          }
+          await new Promise<void>((resolve, reject) => {
+            writeStream.end();
+            writeStream.once('finish', resolve);
+            writeStream.once('error', reject);
+          });
+        } catch {
+          safeDeleteMediaFile(VIDEOS_DIR, videoFilename);
+          fs.rmSync(sessionDir, { recursive: true, force: true });
+          chunkUploadSessions.delete(uploadId);
+          res.status(500).json({ ok: false, error: 'Failed to assemble uploaded video.' });
+          return;
+        }
+
+        fs.rmSync(sessionDir, { recursive: true, force: true });
+        chunkUploadSessions.delete(uploadId);
+
+        let posterFilename: string | null = null;
+        if (req.file && req.file.buffer && ALLOWED_IMAGE_MIMES[req.file.mimetype]) {
+          const pExt = ALLOWED_IMAGE_MIMES[req.file.mimetype];
+          posterFilename = `pst_${Date.now().toString(36)}_${crypto.randomBytes(8).toString('hex')}${pExt}`;
+          const posterPath = path.resolve(POSTERS_DIR, posterFilename);
+          if (posterPath.startsWith(POSTERS_DIR + path.sep)) {
+            fs.writeFileSync(posterPath, req.file.buffer);
+          } else {
+            posterFilename = null;
+          }
+        }
+
+        const caption = String(req.body?.caption || '').trim().slice(0, 500);
+        const soundTitle =
+          String(req.body?.soundTitle || '').trim().slice(0, 80) ||
+          `Original sound - @${req.authUser!.username}`;
+        const category = String(req.body?.category || 'General').trim().slice(0, 32);
+        const visibility =
+          req.body?.visibility === 'followers' || req.body?.visibility === 'private'
+            ? req.body.visibility
+            : 'public';
+        const saveAsDraft = req.body?.saveAsDraft === 'true' || req.body?.saveAsDraft === true;
+        const scheduledAtRaw = req.body?.scheduledAt ? Number(req.body.scheduledAt) : null;
+        const scheduledAt = scheduledAtRaw && scheduledAtRaw > Date.now() ? scheduledAtRaw : null;
+        const status = saveAsDraft ? 'draft' : scheduledAt ? 'scheduled' : 'published';
+
+        const durationSec = Math.max(0, Math.min(3600, Math.round(Number(req.body?.durationSec || 0))));
+        const trimStartSec = Math.max(0, Number(req.body?.trimStartSec || 0));
+        const trimEndSec = Math.max(0, Number(req.body?.trimEndSec || 0));
+        const speedRate = Math.max(0.5, Math.min(2, Number(req.body?.speedRate || 1)));
+
+        const db = loadDb();
+        const record = {
+          id: generateId('vid'),
+          authorId: req.authUser!.id,
+          caption,
+          soundTitle,
+          hashtags: extractHashtags(caption),
+          category,
+          videoFilename,
+          posterFilename,
+          mimeType: sess.mimeType,
+          sizeBytes: assembledBytes,
+          durationSec,
+          visibility: visibility as 'public' | 'followers' | 'private',
+          status: status as 'published' | 'draft' | 'scheduled',
+          scheduledAt,
+          allowDownload: req.body?.allowDownload !== 'false',
+          allowDuet: req.body?.allowDuet !== 'false',
+          allowStitch: req.body?.allowStitch !== 'false',
+          allowComments: req.body?.allowComments !== 'false',
+          duetOfVideoId: req.body?.duetOfVideoId ? String(req.body.duetOfVideoId).slice(0, 80) : null,
+          stitchOfVideoId: req.body?.stitchOfVideoId ? String(req.body.stitchOfVideoId).slice(0, 80) : null,
+          filterPreset: String(req.body?.filterPreset || 'normal').slice(0, 24),
+          speedRate,
+          overlayText: String(req.body?.overlayText || '').trim().slice(0, 140),
+          subtitles: String(req.body?.subtitles || '').trim().slice(0, 1000),
+          trimStartSec,
+          trimEndSec,
+          isSponsored: req.body?.isSponsored === 'true',
+          viewsCount: 0,
+          sharesCount: 0,
+          createdAt: Date.now(),
+        };
+
+        db.videos.unshift(record);
+        if (status === 'published') {
+          for (const handle of extractMentions(caption)) {
+            const mentioned = db.users.find((u) => u.username === handle);
+            if (mentioned && mentioned.id !== req.authUser!.id) {
+              pushNotification(db, {
+                recipientId: mentioned.id,
+                actorId: req.authUser!.id,
+                type: 'mention',
+                videoId: record.id,
+                text: caption.slice(0, 100),
+              });
+            }
+          }
+        }
+        saveDb(db);
+        res.status(201).json({
+          ok: true,
+          video: hydrateVideo(db, record, req.authUser!.id, realtimeHub.getOnlineUserIds()),
+        });
+      });
+    }
+  );
 
   app.post('/api/videos/upload', requireAuth, rateLimitMiddleware('video_upload', 15), (req: AuthenticatedRequest, res: Response) => {
     videoUpload.fields([

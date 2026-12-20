@@ -145,6 +145,17 @@ class RealtimeHub {
     return this.roomSockets.get(roomId)?.size || 0;
   }
 
+  getLiveViewerUserIds(roomId: string): string[] {
+    const socketIds = this.roomSockets.get(roomId);
+    if (!socketIds) return [];
+    const seen = new Set<string>();
+    for (const sid of socketIds) {
+      const client = this.clients.get(sid);
+      if (client?.userId) seen.add(client.userId);
+    }
+    return Array.from(seen);
+  }
+
   private leaveLiveRoom(meta: ClientSocketMeta): void {
     if (!meta.roomId) return;
     const roomId = meta.roomId;
@@ -198,10 +209,19 @@ class RealtimeHub {
       }
       set.add(meta.socketId);
       const count = set.size;
+      let dirty = false;
       if (count > room.peakViewers) {
         room.peakViewers = count;
-        saveDb(db);
+        dirty = true;
       }
+      if (meta.userId) {
+        if (!Array.isArray(room.uniqueViewerIds)) room.uniqueViewerIds = [];
+        if (!room.uniqueViewerIds.includes(meta.userId)) {
+          room.uniqueViewerIds.push(meta.userId);
+          dirty = true;
+        }
+      }
+      if (dirty) saveDb(db);
       this.broadcastToRoom(roomId, {
         type: 'live:viewers',
         roomId,
