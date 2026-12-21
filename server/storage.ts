@@ -86,6 +86,8 @@ export interface UserRecord {
   premiumTier: 'free' | 'plus';
   savedSounds?: string[];
   recentSounds?: string[];
+  favoriteGiftIds?: string[];
+  recentGiftIds?: string[];
   createdAt: number;
 }
 
@@ -294,13 +296,61 @@ export interface DirectMessageRecord {
   createdAt: number;
 }
 
+export type GiftCategory = 'basic' | 'premium' | 'super' | 'seasonal' | 'custom';
+export type GiftAnimationStyle = 'basic' | 'premium' | 'super' | 'cosmic';
+export type GiftDisplayStyle = 'pill' | 'banner' | 'fullscreen';
+export type GiftRarity = 'common' | 'rare' | 'epic' | 'legendary' | 'mythic';
+
 export interface GiftItemRecord {
   id: string;
   name: string;
   icon: string;
   coinCost: number;
   animationType: 'sparkle' | 'burst' | 'crown' | 'rocket';
+  category: GiftCategory;
+  thumbnailUrl?: string | null;
+  animationAssetUrl?: string | null;
+  soundAssetUrl?: string | null;
+  animationStyle: GiftAnimationStyle;
+  effectKey: string;
+  durationMs: number;
+  priority: number;
+  displayStyle: GiftDisplayStyle;
+  rarity: GiftRarity;
+  eventTag?: string | null;
+  startsAt?: number | null;
+  endsAt?: number | null;
+  sortOrder?: number;
   enabled: boolean;
+}
+
+export interface LiveGiftEventRecord {
+  id: string;
+  roomId: string;
+  senderId: string;
+  recipientId: string;
+  giftId: string;
+  giftName: string;
+  giftIcon: string;
+  giftCategory: GiftCategory;
+  animationStyle: GiftAnimationStyle;
+  effectKey: string;
+  displayStyle: GiftDisplayStyle;
+  rarity: GiftRarity;
+  durationMs: number;
+  priority: number;
+  thumbnailUrl?: string | null;
+  animationAssetUrl?: string | null;
+  soundAssetUrl?: string | null;
+  quantity: number;
+  unitCoinCost: number;
+  totalCoins: number;
+  creatorEarningsCoins: number;
+  platformCommissionCoins: number;
+  comboCount: number;
+  comboKey: string;
+  txId: string;
+  createdAt: number;
 }
 
 export interface WalletTransactionRecord {
@@ -436,6 +486,7 @@ export interface PlatformDatabase {
   stories: StoryRecord[];
   liveRooms: LiveRoomRecord[];
   liveMessages: LiveMessageRecord[];
+  liveGiftEvents: LiveGiftEventRecord[];
   conversations: ConversationRecord[];
   directMessages: DirectMessageRecord[];
   gifts: GiftItemRecord[];
@@ -462,26 +513,73 @@ export const COVERS_DIR = path.join(UPLOADS_ROOT, 'covers');
 export const STORIES_DIR = path.join(UPLOADS_ROOT, 'stories');
 export const MESSAGES_DIR = path.join(UPLOADS_ROOT, 'messages');
 export const CHUNKS_DIR = path.join(UPLOADS_ROOT, 'chunks');
+export const GIFTS_DIR = path.join(UPLOADS_ROOT, 'gifts');
 
 const DB_FILE = path.join(STORAGE_ROOT, 'db.json');
 const DB_BAK_FILE = `${DB_FILE}.bak`;
 let lastAutoBackupAt = 0;
 
 const DEFAULT_GIFTS: GiftItemRecord[] = [
-  { id: 'gift_rose', name: 'Rose', icon: '🌹', coinCost: 1, animationType: 'sparkle', enabled: true },
-  { id: 'gift_heart', name: 'Heart', icon: '❤️', coinCost: 5, animationType: 'sparkle', enabled: true },
-  { id: 'gift_hand', name: 'Wave', icon: '👋', coinCost: 15, animationType: 'sparkle', enabled: true },
-  { id: 'gift_perfume', name: 'Perfume', icon: '🧴', coinCost: 20, animationType: 'burst', enabled: true },
-  { id: 'gift_flower', name: 'Bouquet', icon: '💐', coinCost: 30, animationType: 'burst', enabled: true },
-  { id: 'gift_flame', name: 'Flame', icon: '🔥', coinCost: 50, animationType: 'burst', enabled: true },
-  { id: 'gift_crown', name: 'Crown', icon: '👑', coinCost: 100, animationType: 'crown', enabled: true },
-  { id: 'gift_diamond', name: 'Diamond', icon: '💎', coinCost: 199, animationType: 'crown', enabled: true },
-  { id: 'gift_rocket', name: 'Rocket', icon: '🚀', coinCost: 500, animationType: 'rocket', enabled: true },
-  { id: 'gift_lion', name: 'Lion', icon: '🦁', coinCost: 1000, animationType: 'rocket', enabled: true },
-  { id: 'gift_car', name: 'Luxury Car', icon: '🏎️', coinCost: 1500, animationType: 'rocket', enabled: true },
-  { id: 'gift_galaxy', name: 'Galaxy', icon: '🌌', coinCost: 2500, animationType: 'rocket', enabled: true },
-  { id: 'gift_castle', name: 'Castle', icon: '🏰', coinCost: 5000, animationType: 'crown', enabled: true },
-  { id: 'gift_universe', name: 'Universe', icon: '🪐', coinCost: 9999, animationType: 'rocket', enabled: true },
+  // ── BASIC GIFTS ──────────────────────────────────────────────────────────
+  { id: 'gift_rose', name: 'Rose', icon: '🌹', coinCost: 1, animationType: 'sparkle', category: 'basic', animationStyle: 'basic', effectKey: 'rose', durationMs: 2800, priority: 10, displayStyle: 'pill', rarity: 'common', sortOrder: 1, enabled: true },
+  { id: 'gift_heart', name: 'Heart', icon: '❤️', coinCost: 5, animationType: 'sparkle', category: 'basic', animationStyle: 'basic', effectKey: 'heart', durationMs: 2800, priority: 12, displayStyle: 'pill', rarity: 'common', sortOrder: 2, enabled: true },
+  { id: 'gift_like', name: 'Like', icon: '👍', coinCost: 5, animationType: 'sparkle', category: 'basic', animationStyle: 'basic', effectKey: 'like', durationMs: 2600, priority: 11, displayStyle: 'pill', rarity: 'common', sortOrder: 3, enabled: true },
+  { id: 'gift_finger_heart', name: 'Finger Heart', icon: '🫰', coinCost: 10, animationType: 'sparkle', category: 'basic', animationStyle: 'basic', effectKey: 'finger_heart', durationMs: 2800, priority: 13, displayStyle: 'pill', rarity: 'common', sortOrder: 4, enabled: true },
+  { id: 'gift_flower_single', name: 'Flower', icon: '🌸', coinCost: 10, animationType: 'sparkle', category: 'basic', animationStyle: 'basic', effectKey: 'flower', durationMs: 2800, priority: 13, displayStyle: 'pill', rarity: 'common', sortOrder: 5, enabled: true },
+  { id: 'gift_coffee', name: 'Coffee', icon: '☕', coinCost: 15, animationType: 'sparkle', category: 'basic', animationStyle: 'basic', effectKey: 'coffee', durationMs: 2900, priority: 14, displayStyle: 'pill', rarity: 'common', sortOrder: 6, enabled: true },
+  { id: 'gift_hand', name: 'Wave', icon: '👋', coinCost: 15, animationType: 'sparkle', category: 'basic', animationStyle: 'basic', effectKey: 'wave', durationMs: 2800, priority: 14, displayStyle: 'pill', rarity: 'common', sortOrder: 7, enabled: true },
+  { id: 'gift_hand_heart', name: 'Hand Heart', icon: '🫶', coinCost: 15, animationType: 'sparkle', category: 'basic', animationStyle: 'basic', effectKey: 'hand_heart', durationMs: 2900, priority: 15, displayStyle: 'pill', rarity: 'common', sortOrder: 8, enabled: true },
+  { id: 'gift_chocolate', name: 'Chocolate', icon: '🍫', coinCost: 20, animationType: 'burst', category: 'basic', animationStyle: 'basic', effectKey: 'chocolate', durationMs: 3000, priority: 16, displayStyle: 'pill', rarity: 'common', sortOrder: 9, enabled: true },
+  { id: 'gift_perfume', name: 'Perfume', icon: '🧴', coinCost: 20, animationType: 'burst', category: 'basic', animationStyle: 'basic', effectKey: 'perfume', durationMs: 3000, priority: 16, displayStyle: 'pill', rarity: 'common', sortOrder: 10, enabled: true },
+  { id: 'gift_balloon', name: 'Balloon', icon: '🎈', coinCost: 25, animationType: 'burst', category: 'basic', animationStyle: 'basic', effectKey: 'balloon', durationMs: 3000, priority: 17, displayStyle: 'pill', rarity: 'common', sortOrder: 11, enabled: true },
+  { id: 'gift_flower', name: 'Bouquet', icon: '💐', coinCost: 30, animationType: 'burst', category: 'basic', animationStyle: 'basic', effectKey: 'bouquet', durationMs: 3100, priority: 18, displayStyle: 'pill', rarity: 'common', sortOrder: 12, enabled: true },
+  { id: 'gift_teddy_bear', name: 'Teddy Bear', icon: '🧸', coinCost: 35, animationType: 'burst', category: 'basic', animationStyle: 'basic', effectKey: 'teddy_bear', durationMs: 3100, priority: 19, displayStyle: 'pill', rarity: 'common', sortOrder: 13, enabled: true },
+  { id: 'gift_cake', name: 'Cake', icon: '🎂', coinCost: 40, animationType: 'burst', category: 'basic', animationStyle: 'basic', effectKey: 'cake', durationMs: 3200, priority: 20, displayStyle: 'pill', rarity: 'common', sortOrder: 14, enabled: true },
+  { id: 'gift_flame', name: 'Flame', icon: '🔥', coinCost: 50, animationType: 'burst', category: 'basic', animationStyle: 'basic', effectKey: 'flame', durationMs: 3200, priority: 21, displayStyle: 'pill', rarity: 'rare', sortOrder: 15, enabled: true },
+  { id: 'gift_love_letter', name: 'Love Letter', icon: '💌', coinCost: 50, animationType: 'burst', category: 'basic', animationStyle: 'basic', effectKey: 'love_letter', durationMs: 3200, priority: 21, displayStyle: 'pill', rarity: 'rare', sortOrder: 16, enabled: true },
+
+  // ── PREMIUM GIFTS ────────────────────────────────────────────────────────
+  { id: 'gift_crown', name: 'Crown', icon: '👑', coinCost: 100, animationType: 'crown', category: 'premium', animationStyle: 'premium', effectKey: 'crown', durationMs: 3800, priority: 40, displayStyle: 'banner', rarity: 'rare', sortOrder: 20, enabled: true },
+  { id: 'gift_luxury_perfume', name: 'Luxury Perfume', icon: '✨', coinCost: 120, animationType: 'crown', category: 'premium', animationStyle: 'premium', effectKey: 'luxury_perfume', durationMs: 3800, priority: 42, displayStyle: 'banner', rarity: 'rare', sortOrder: 21, enabled: true },
+  { id: 'gift_diamond', name: 'Diamond', icon: '💎', coinCost: 199, animationType: 'crown', category: 'premium', animationStyle: 'premium', effectKey: 'diamond', durationMs: 4000, priority: 46, displayStyle: 'banner', rarity: 'epic', sortOrder: 22, enabled: true },
+  { id: 'gift_ring', name: 'Ring', icon: '💍', coinCost: 250, animationType: 'crown', category: 'premium', animationStyle: 'premium', effectKey: 'ring', durationMs: 4000, priority: 48, displayStyle: 'banner', rarity: 'epic', sortOrder: 23, enabled: true },
+  { id: 'gift_crystal_heart', name: 'Crystal Heart', icon: '💖', coinCost: 299, animationType: 'crown', category: 'premium', animationStyle: 'premium', effectKey: 'crystal_heart', durationMs: 4100, priority: 50, displayStyle: 'banner', rarity: 'epic', sortOrder: 24, enabled: true },
+  { id: 'gift_luxury_watch', name: 'Luxury Watch', icon: '⌚', coinCost: 350, animationType: 'crown', category: 'premium', animationStyle: 'premium', effectKey: 'luxury_watch', durationMs: 4200, priority: 52, displayStyle: 'banner', rarity: 'epic', sortOrder: 25, enabled: true },
+  { id: 'gift_gold_bar', name: 'Gold Bar', icon: '🪙', coinCost: 450, animationType: 'crown', category: 'premium', animationStyle: 'premium', effectKey: 'gold_bar', durationMs: 4200, priority: 54, displayStyle: 'banner', rarity: 'epic', sortOrder: 26, enabled: true },
+  { id: 'gift_golden_crown', name: 'Golden Crown', icon: '👑', coinCost: 550, animationType: 'crown', category: 'premium', animationStyle: 'premium', effectKey: 'golden_crown', durationMs: 4400, priority: 56, displayStyle: 'banner', rarity: 'epic', sortOrder: 27, enabled: true },
+  { id: 'gift_golden_wings', name: 'Golden Wings', icon: '🪽', coinCost: 680, animationType: 'crown', category: 'premium', animationStyle: 'premium', effectKey: 'golden_wings', durationMs: 4500, priority: 58, displayStyle: 'banner', rarity: 'legendary', sortOrder: 28, enabled: true },
+  { id: 'gift_royal_throne', name: 'Royal Throne', icon: '🪑', coinCost: 800, animationType: 'crown', category: 'premium', animationStyle: 'premium', effectKey: 'royal_throne', durationMs: 4600, priority: 60, displayStyle: 'banner', rarity: 'legendary', sortOrder: 29, enabled: true },
+  { id: 'gift_premium_car', name: 'Premium Car', icon: '🚘', coinCost: 950, animationType: 'rocket', category: 'premium', animationStyle: 'super', effectKey: 'super_car', durationMs: 4800, priority: 64, displayStyle: 'fullscreen', rarity: 'legendary', sortOrder: 30, enabled: true },
+
+  // ── SUPER & COSMIC GIFTS ─────────────────────────────────────────────────
+  { id: 'gift_rocket', name: 'Rocket', icon: '🚀', coinCost: 500, animationType: 'rocket', category: 'super', animationStyle: 'super', effectKey: 'rocket', durationMs: 5200, priority: 72, displayStyle: 'fullscreen', rarity: 'legendary', sortOrder: 40, enabled: true },
+  { id: 'gift_lion', name: 'Lion', icon: '🦁', coinCost: 1000, animationType: 'rocket', category: 'super', animationStyle: 'super', effectKey: 'lion', durationMs: 5600, priority: 82, displayStyle: 'fullscreen', rarity: 'legendary', sortOrder: 41, enabled: true },
+  { id: 'gift_sports_car', name: 'Sports Car', icon: '🏁', coinCost: 1200, animationType: 'rocket', category: 'super', animationStyle: 'super', effectKey: 'sports_car', durationMs: 5200, priority: 78, displayStyle: 'fullscreen', rarity: 'legendary', sortOrder: 42, enabled: true },
+  { id: 'gift_car', name: 'Super Car', icon: '🏎️', coinCost: 1500, animationType: 'rocket', category: 'super', animationStyle: 'super', effectKey: 'super_car', durationMs: 5500, priority: 84, displayStyle: 'fullscreen', rarity: 'legendary', sortOrder: 43, enabled: true },
+  { id: 'gift_helicopter', name: 'Helicopter', icon: '🚁', coinCost: 1800, animationType: 'rocket', category: 'super', animationStyle: 'super', effectKey: 'helicopter', durationMs: 5400, priority: 85, displayStyle: 'fullscreen', rarity: 'legendary', sortOrder: 44, enabled: true },
+  { id: 'gift_luxury_yacht', name: 'Luxury Yacht', icon: '🛥️', coinCost: 2200, animationType: 'rocket', category: 'super', animationStyle: 'super', effectKey: 'yacht', durationMs: 5600, priority: 86, displayStyle: 'fullscreen', rarity: 'legendary', sortOrder: 45, enabled: true },
+  { id: 'gift_galaxy', name: 'Galaxy', icon: '🌌', coinCost: 2500, animationType: 'rocket', category: 'super', animationStyle: 'cosmic', effectKey: 'galaxy', durationMs: 6000, priority: 90, displayStyle: 'fullscreen', rarity: 'mythic', sortOrder: 46, enabled: true },
+  { id: 'gift_planet', name: 'Planet', icon: '🪐', coinCost: 2800, animationType: 'rocket', category: 'super', animationStyle: 'cosmic', effectKey: 'planet', durationMs: 5800, priority: 89, displayStyle: 'fullscreen', rarity: 'mythic', sortOrder: 47, enabled: true },
+  { id: 'gift_private_jet', name: 'Private Jet', icon: '🛩️', coinCost: 3000, animationType: 'rocket', category: 'super', animationStyle: 'super', effectKey: 'private_jet', durationMs: 5800, priority: 91, displayStyle: 'fullscreen', rarity: 'legendary', sortOrder: 48, enabled: true },
+  { id: 'gift_space_shuttle', name: 'Space Shuttle', icon: '🛸', coinCost: 3500, animationType: 'rocket', category: 'super', animationStyle: 'super', effectKey: 'space_shuttle', durationMs: 6000, priority: 92, displayStyle: 'fullscreen', rarity: 'mythic', sortOrder: 49, enabled: true },
+  { id: 'gift_dragon', name: 'Dragon', icon: '🐉', coinCost: 4000, animationType: 'rocket', category: 'super', animationStyle: 'super', effectKey: 'dragon', durationMs: 6200, priority: 93, displayStyle: 'fullscreen', rarity: 'mythic', sortOrder: 50, enabled: true },
+  { id: 'gift_phoenix', name: 'Phoenix', icon: '🔥', coinCost: 4200, animationType: 'rocket', category: 'super', animationStyle: 'super', effectKey: 'phoenix', durationMs: 6200, priority: 94, displayStyle: 'fullscreen', rarity: 'mythic', sortOrder: 51, enabled: true },
+  { id: 'gift_golden_lion', name: 'Golden Lion', icon: '🦁', coinCost: 4500, animationType: 'rocket', category: 'super', animationStyle: 'super', effectKey: 'golden_lion', durationMs: 6400, priority: 95, displayStyle: 'fullscreen', rarity: 'mythic', sortOrder: 52, enabled: true },
+  { id: 'gift_castle', name: 'Castle', icon: '🏰', coinCost: 5000, animationType: 'crown', category: 'super', animationStyle: 'super', effectKey: 'castle', durationMs: 6400, priority: 96, displayStyle: 'fullscreen', rarity: 'mythic', sortOrder: 53, enabled: true },
+  { id: 'gift_royal_palace', name: 'Royal Palace', icon: '🏛️', coinCost: 6500, animationType: 'crown', category: 'super', animationStyle: 'super', effectKey: 'royal_palace', durationMs: 6600, priority: 97, displayStyle: 'fullscreen', rarity: 'mythic', sortOrder: 54, enabled: true },
+  { id: 'gift_luxury_mansion', name: 'Luxury Mansion', icon: '🏡', coinCost: 7500, animationType: 'crown', category: 'super', animationStyle: 'super', effectKey: 'luxury_mansion', durationMs: 6800, priority: 98, displayStyle: 'fullscreen', rarity: 'mythic', sortOrder: 55, enabled: true },
+  { id: 'gift_diamond_galaxy', name: 'Diamond Galaxy', icon: '💠', coinCost: 8500, animationType: 'rocket', category: 'super', animationStyle: 'cosmic', effectKey: 'diamond_galaxy', durationMs: 7000, priority: 99, displayStyle: 'fullscreen', rarity: 'mythic', sortOrder: 56, enabled: true },
+  { id: 'gift_universe', name: 'Universe', icon: '🌌', coinCost: 9999, animationType: 'rocket', category: 'super', animationStyle: 'cosmic', effectKey: 'universe', durationMs: 7400, priority: 100, displayStyle: 'fullscreen', rarity: 'mythic', sortOrder: 57, enabled: true },
+
+  // ── SEASONAL & SPECIAL GIFTS ─────────────────────────────────────────────
+  { id: 'gift_santa_helper', name: "Santa's Helper", icon: '🧝', coinCost: 10, animationType: 'sparkle', category: 'seasonal', animationStyle: 'basic', effectKey: 'santa', durationMs: 3000, priority: 25, displayStyle: 'pill', rarity: 'rare', eventTag: 'Christmas', sortOrder: 70, enabled: true },
+  { id: 'gift_christmas_tree', name: 'Christmas Tree', icon: '🎄', coinCost: 150, animationType: 'crown', category: 'seasonal', animationStyle: 'premium', effectKey: 'christmas', durationMs: 4200, priority: 50, displayStyle: 'banner', rarity: 'epic', eventTag: 'Christmas', sortOrder: 71, enabled: true },
+  { id: 'gift_birthday_party', name: 'Birthday Bash', icon: '🎉', coinCost: 99, animationType: 'burst', category: 'seasonal', animationStyle: 'premium', effectKey: 'birthday', durationMs: 4000, priority: 45, displayStyle: 'banner', rarity: 'rare', eventTag: 'Birthday', sortOrder: 72, enabled: true },
+  { id: 'gift_valentine_rose', name: 'Valentine Heart', icon: '💘', coinCost: 199, animationType: 'crown', category: 'seasonal', animationStyle: 'premium', effectKey: 'valentine', durationMs: 4200, priority: 52, displayStyle: 'banner', rarity: 'epic', eventTag: 'Valentine', sortOrder: 73, enabled: true },
+  { id: 'gift_halloween_pumpkin', name: 'Spooky Pumpkin', icon: '🎃', coinCost: 88, animationType: 'burst', category: 'seasonal', animationStyle: 'premium', effectKey: 'halloween', durationMs: 4000, priority: 44, displayStyle: 'banner', rarity: 'rare', eventTag: 'Halloween', sortOrder: 74, enabled: true },
+  { id: 'gift_new_year_fireworks', name: 'New Year Fireworks', icon: '🎆', coinCost: 399, animationType: 'rocket', category: 'seasonal', animationStyle: 'super', effectKey: 'new_year', durationMs: 5200, priority: 75, displayStyle: 'fullscreen', rarity: 'legendary', eventTag: 'New Year', sortOrder: 75, enabled: true },
+  { id: 'gift_celebration_champagne', name: 'Celebration', icon: '🥂', coinCost: 299, animationType: 'crown', category: 'seasonal', animationStyle: 'premium', effectKey: 'celebration', durationMs: 4300, priority: 55, displayStyle: 'banner', rarity: 'epic', eventTag: 'Celebration', sortOrder: 76, enabled: true },
+  { id: 'gift_limited_trophy', name: 'ARATRADERS Trophy', icon: '🏆', coinCost: 1999, animationType: 'rocket', category: 'seasonal', animationStyle: 'super', effectKey: 'limited_trophy', durationMs: 5600, priority: 88, displayStyle: 'fullscreen', rarity: 'mythic', eventTag: 'Limited Edition', sortOrder: 77, enabled: true },
 ];
 
 const DEFAULT_SETTINGS: PlatformSettings = {
@@ -524,6 +622,7 @@ export function ensureStorageDirectories(): void {
     STORIES_DIR,
     MESSAGES_DIR,
     CHUNKS_DIR,
+    GIFTS_DIR,
   ]) {
     fs.mkdirSync(dir, { recursive: true });
   }
@@ -603,6 +702,7 @@ export function getStorageHealthSummary(db: PlatformDatabase) {
   const postersDisk = getDirStats(POSTERS_DIR);
   const voiceoversDisk = getDirStats(VOICEOVERS_DIR);
   const avatarsDisk = getDirStats(AVATARS_DIR);
+  const giftsDisk = getDirStats(GIFTS_DIR);
   const backups = listDatabaseBackups();
   let missingMediaCount = 0;
   for (const v of db.videos) {
@@ -626,6 +726,7 @@ export function getStorageHealthSummary(db: PlatformDatabase) {
       posters: postersDisk,
       voiceovers: voiceoversDisk,
       avatars: avatarsDisk,
+      gifts: giftsDisk,
     },
     backupsCount: backups.length,
     latestBackupAt: backups[0]?.createdAt || null,
@@ -698,9 +799,10 @@ function createEmptyDatabase(): PlatformDatabase {
     stories: [],
     liveRooms: [],
     liveMessages: [],
+    liveGiftEvents: [],
     conversations: [],
     directMessages: [],
-    gifts: [...DEFAULT_GIFTS],
+    gifts: DEFAULT_GIFTS.map((g) => ({ ...g })),
     transactions: [],
     payoutRequests: [],
     notifications: [],
@@ -750,7 +852,87 @@ function normalizeUser(u: Partial<UserRecord>): UserRecord {
     premiumTier: u.premiumTier === 'plus' ? 'plus' : 'free',
     savedSounds: Array.isArray(u.savedSounds) ? u.savedSounds.map(String).slice(0, 100) : [],
     recentSounds: Array.isArray(u.recentSounds) ? u.recentSounds.map(String).slice(0, 40) : [],
+    favoriteGiftIds: Array.isArray(u.favoriteGiftIds) ? u.favoriteGiftIds.map(String).slice(0, 60) : [],
+    recentGiftIds: Array.isArray(u.recentGiftIds) ? u.recentGiftIds.map(String).slice(0, 20) : [],
     createdAt: Number(u.createdAt || Date.now()),
+  };
+}
+
+function normalizeGift(g: Partial<GiftItemRecord>, fallback?: GiftItemRecord): GiftItemRecord {
+  const coinCost = Math.max(1, Math.floor(Number(g.coinCost ?? fallback?.coinCost ?? 10)));
+  const defaultStyle: GiftAnimationStyle =
+    coinCost >= 2500 ? 'cosmic' : coinCost >= 500 ? 'super' : coinCost >= 100 ? 'premium' : 'basic';
+  const defaultCategory: GiftCategory =
+    coinCost >= 500 ? 'super' : coinCost >= 100 ? 'premium' : 'basic';
+  const defaultDisplay: GiftDisplayStyle =
+    defaultStyle === 'cosmic' || defaultStyle === 'super'
+      ? 'fullscreen'
+      : defaultStyle === 'premium'
+      ? 'banner'
+      : 'pill';
+  const defaultRarity: GiftRarity =
+    coinCost >= 2500
+      ? 'mythic'
+      : coinCost >= 500
+      ? 'legendary'
+      : coinCost >= 199
+      ? 'epic'
+      : coinCost >= 50
+      ? 'rare'
+      : 'common';
+  return {
+    id: String(g.id || fallback?.id || generateId('gift')),
+    name: String(g.name || fallback?.name || 'Gift').slice(0, 40),
+    icon: String(g.icon || fallback?.icon || '🎁').slice(0, 8),
+    coinCost,
+    animationType:
+      g.animationType === 'sparkle' ||
+      g.animationType === 'burst' ||
+      g.animationType === 'crown' ||
+      g.animationType === 'rocket'
+        ? g.animationType
+        : fallback?.animationType || 'sparkle',
+    category:
+      g.category === 'basic' ||
+      g.category === 'premium' ||
+      g.category === 'super' ||
+      g.category === 'seasonal' ||
+      g.category === 'custom'
+        ? g.category
+        : fallback?.category || defaultCategory,
+    thumbnailUrl: g.thumbnailUrl ?? fallback?.thumbnailUrl ?? null,
+    animationAssetUrl: g.animationAssetUrl ?? fallback?.animationAssetUrl ?? null,
+    soundAssetUrl: g.soundAssetUrl ?? fallback?.soundAssetUrl ?? null,
+    animationStyle:
+      g.animationStyle === 'basic' ||
+      g.animationStyle === 'premium' ||
+      g.animationStyle === 'super' ||
+      g.animationStyle === 'cosmic'
+        ? g.animationStyle
+        : fallback?.animationStyle || defaultStyle,
+    effectKey: String(g.effectKey || fallback?.effectKey || 'generic').slice(0, 40),
+    durationMs: Math.max(
+      1500,
+      Math.min(12000, Math.floor(Number(g.durationMs ?? fallback?.durationMs ?? 3200)))
+    ),
+    priority: Math.max(1, Math.min(100, Math.floor(Number(g.priority ?? fallback?.priority ?? 20)))),
+    displayStyle:
+      g.displayStyle === 'pill' || g.displayStyle === 'banner' || g.displayStyle === 'fullscreen'
+        ? g.displayStyle
+        : fallback?.displayStyle || defaultDisplay,
+    rarity:
+      g.rarity === 'common' ||
+      g.rarity === 'rare' ||
+      g.rarity === 'epic' ||
+      g.rarity === 'legendary' ||
+      g.rarity === 'mythic'
+        ? g.rarity
+        : fallback?.rarity || defaultRarity,
+    eventTag: g.eventTag ?? fallback?.eventTag ?? null,
+    startsAt: g.startsAt ?? fallback?.startsAt ?? null,
+    endsAt: g.endsAt ?? fallback?.endsAt ?? null,
+    sortOrder: Number(g.sortOrder ?? fallback?.sortOrder ?? 90),
+    enabled: g.enabled !== false,
   };
 }
 
@@ -876,17 +1058,20 @@ function normalizeDb(raw: Partial<PlatformDatabase> | null | undefined): Platfor
         }))
       : [],
     liveMessages: Array.isArray(raw.liveMessages) ? raw.liveMessages : [],
+    liveGiftEvents: Array.isArray(raw.liveGiftEvents) ? raw.liveGiftEvents.slice(0, 3000) : [],
     conversations: Array.isArray(raw.conversations) ? raw.conversations : [],
     directMessages: Array.isArray(raw.directMessages) ? raw.directMessages : [],
     gifts: (() => {
-      const existing = Array.isArray(raw.gifts) ? raw.gifts : [];
-      const byId = new Map(existing.map((g) => [g.id, g]));
+      const defById = new Map(DEFAULT_GIFTS.map((d) => [d.id, d]));
+      const existingRaw = Array.isArray(raw.gifts) ? raw.gifts : [];
+      const merged: GiftItemRecord[] = existingRaw.map((g) => normalizeGift(g, defById.get(g.id)));
+      const presentIds = new Set(merged.map((g) => g.id));
       for (const def of DEFAULT_GIFTS) {
-        if (!byId.has(def.id)) {
-          existing.push({ ...def });
+        if (!presentIds.has(def.id)) {
+          merged.push({ ...def });
         }
       }
-      return existing.length > 0 ? existing : [...DEFAULT_GIFTS];
+      return merged.sort((a, b) => (a.sortOrder ?? 90) - (b.sortOrder ?? 90) || a.coinCost - b.coinCost);
     })(),
     transactions: Array.isArray(raw.transactions) ? raw.transactions : [],
     payoutRequests: Array.isArray(raw.payoutRequests) ? raw.payoutRequests : [],
@@ -956,6 +1141,7 @@ export function saveDb(db: PlatformDatabase): void {
   if (db.notifications.length > 5000) db.notifications = db.notifications.slice(0, 5000);
   if (db.auditLogs.length > 5000) db.auditLogs = db.auditLogs.slice(0, 5000);
   if (db.uploadRecords.length > 2000) db.uploadRecords = db.uploadRecords.slice(0, 2000);
+  if (db.liveGiftEvents.length > 3000) db.liveGiftEvents = db.liveGiftEvents.slice(0, 3000);
   dbCache = db;
   const tmpFile = `${DB_FILE}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), 'utf8');

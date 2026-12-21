@@ -214,20 +214,32 @@ export default function App() {
       .catch(() => setCanShowAdminNav(false));
   }, [currentUser]);
 
-  // Real-time WebSocket connection & event handlers
+  // Real-time WebSocket connection & global event handlers (active for all visitors so LIVE & global feed stay instant)
   useEffect(() => {
-    if (!currentUser) {
-      wsClient.disconnect();
-      return;
-    }
     wsClient.connect();
+    if (currentUser) {
+      import('./lib/api').then(({ getInMemoryAuthToken }) => {
+        const tok = getInMemoryAuthToken();
+        if (tok) wsClient.authenticate(tok);
+      });
+    } else {
+      wsClient.authenticate(null);
+    }
+
     const unsub = wsClient.subscribe((ev) => {
-      if (ev.type === 'notification:new') {
+      if (ev.type === 'notification:new' && currentUser) {
         setUnreadCount((c) => c + 1);
-        const text =
-          typeof ev.text === 'string' && ev.text
-            ? ev.text
+        const ntfObj = ev.notification as { text?: string; type?: string; actor?: { username?: string; displayName?: string } } | undefined;
+        const actorLabel = ntfObj?.actor?.displayName || (ntfObj?.actor?.username ? `@${ntfObj.actor.username}` : 'Someone');
+        const fallbackFromType =
+          ntfObj?.type === 'follow'
+            ? `${actorLabel} started following you`
+            : ntfObj?.type === 'gift'
+            ? `${actorLabel} sent you a gift`
+            : ntfObj?.text
+            ? `${actorLabel} ${ntfObj.text}`
             : 'You have a new notification on ARATRADERS.';
+        const text = typeof ev.text === 'string' && ev.text ? ev.text : fallbackFromType;
         showToast(text);
         if (
           typeof window !== 'undefined' &&
@@ -241,9 +253,9 @@ export default function App() {
             // ignore notification errors in sandboxed frames
           }
         }
-      } else if (ev.type === 'dm:message') {
+      } else if (ev.type === 'dm:message' && currentUser) {
         setUnreadMessages((c) => c + 1);
-      } else if (ev.type === 'wallet:updated') {
+      } else if (ev.type === 'wallet:updated' && currentUser) {
         setCurrentUser((prev) =>
           prev
             ? {
@@ -257,6 +269,18 @@ export default function App() {
               }
             : prev
         );
+      } else if (ev.type === 'feed:new_video' && typeof ev.videoId === 'string') {
+        const vidId = ev.videoId;
+        api
+          .getVideoById(vidId)
+          .then((res) => {
+            if (!res.video || res.video.visibility !== 'public') return;
+            setFeedVideos((prev) => {
+              if (prev.some((v) => v.id === res.video.id)) return prev;
+              return [res.video, ...prev];
+            });
+          })
+          .catch(() => {});
       }
     });
     return () => {

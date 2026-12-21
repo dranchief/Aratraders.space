@@ -24,6 +24,7 @@ import type {
   UserRole,
   WalletTransaction,
 } from '../types';
+import { AdminGiftStudio } from './AdminGiftStudio';
 
 interface AdminPanelProps {
   currentUser: PublicUser | null;
@@ -38,7 +39,7 @@ export function AdminPanel({
   onCurrentUserUpdated,
   onNotify,
 }: AdminPanelProps) {
-  const [tab, setTab] = useState<'users' | 'reports' | 'finance' | 'settings' | 'storage' | 'audit'>('users');
+  const [tab, setTab] = useState<'users' | 'reports' | 'finance' | 'gifts' | 'settings' | 'storage' | 'audit'>('users');
   const [loading, setLoading] = useState(true);
   const [bootstrap, setBootstrap] = useState<{ hasSuperAdmin: boolean; canClaimBootstrap: boolean } | null>(null);
   const [passcode, setPasscode] = useState('');
@@ -262,7 +263,8 @@ export function AdminPanel({
             {[
               { id: 'users', label: 'Users & RBAC', icon: Users },
               { id: 'reports', label: `Moderation (${stats.openReports})`, icon: Flag },
-              { id: 'finance', label: 'Coins, Gifts & Payouts', icon: Coins },
+              { id: 'finance', label: 'Coins & Payouts', icon: Coins },
+              { id: 'gifts', label: `Gift Studio (${gifts.length})`, icon: Gift },
               { id: 'settings', label: 'Platform Settings', icon: Settings },
               { id: 'storage', label: 'Storage & Backups', icon: HardDrive },
               { id: 'audit', label: 'Security Audit Logs', icon: ScrollText },
@@ -541,12 +543,21 @@ export function AdminPanel({
                 </div>
               </div>
 
-              {/* Manage Gift Shop */}
+              {/* Manage Gift Shop Quick Summary */}
               <div className="lg:col-span-5 rounded-2xl bg-[var(--surface-1)] border border-[var(--border-subtle)] p-5 space-y-4">
-                <h2 className="text-sm font-bold flex items-center gap-2">
-                  <Gift className="w-4 h-4 text-[#fe2c55]" />
-                  Virtual Gift Shop ({gifts.length})
-                </h2>
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-bold flex items-center gap-2">
+                    <Gift className="w-4 h-4 text-[#fe2c55]" />
+                    Virtual Gift Shop ({gifts.length})
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setTab('gifts')}
+                    className="px-3 py-1.5 rounded-lg bg-[#fe2c55] text-white text-[11px] font-bold"
+                  >
+                    Open Gift Studio
+                  </button>
+                </div>
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
@@ -578,7 +589,7 @@ export function AdminPanel({
                       required
                       value={giftName}
                       onChange={(e) => setGiftName(e.target.value)}
-                      placeholder="Gift name"
+                      placeholder="Quick add gift"
                       className="col-span-2 h-9 rounded-lg bg-[var(--surface-2)] border border-[var(--border-subtle)] px-2.5 text-xs"
                     />
                     <input
@@ -591,25 +602,35 @@ export function AdminPanel({
                     />
                   </div>
                   <button type="submit" className="w-full h-9 rounded-lg bg-[#fe2c55] text-white text-xs font-bold">
-                    Add Virtual Gift
+                    Quick Add Virtual Gift
                   </button>
                 </form>
 
-                <div className="space-y-1.5">
-                  {gifts.map((g) => (
+                <div className="space-y-1.5 max-h-[340px] overflow-y-auto pr-1">
+                  {gifts.slice(0, 16).map((g) => (
                     <div
                       key={g.id}
                       className="px-3 py-2 rounded-lg bg-[var(--surface-2)]/60 flex items-center justify-between text-xs"
                     >
-                      <span>
+                      <span className="truncate">
                         {g.icon} <strong>{g.name}</strong>
                       </span>
-                      <span className="font-bold text-amber-400">{g.coinCost} coins</span>
+                      <span className="font-bold text-amber-400 shrink-0">{g.coinCost} coins</span>
                     </div>
                   ))}
                 </div>
               </div>
             </div>
+          )}
+
+          {/* Full Admin Gift Management Studio */}
+          {tab === 'gifts' && (
+            <AdminGiftStudio
+              gifts={gifts}
+              currentUser={currentUser}
+              onRefresh={loadAdminData}
+              onNotify={onNotify}
+            />
           )}
 
           {/* Platform Settings & Announcements */}

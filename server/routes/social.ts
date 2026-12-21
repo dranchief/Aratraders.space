@@ -42,6 +42,45 @@ const ALLOWED_MESSAGE_MIMES: Record<string, { ext: string; mediaType: 'image' | 
   'audio/mp4': { ext: '.m4a', mediaType: 'voice' },
 };
 
+function formatNotificationSummary(
+  actorName: string,
+  payload: Omit<NotificationRecord, 'id' | 'read' | 'createdAt'>
+): string {
+  if (payload.text) {
+    return `${actorName} ${payload.text}`;
+  }
+  switch (payload.type) {
+    case 'follow':
+      return `${actorName} started following you`;
+    case 'like':
+      return `${actorName} liked your video`;
+    case 'comment':
+      return `${actorName} commented on your video`;
+    case 'reply':
+      return `${actorName} replied to your comment`;
+    case 'mention':
+      return `${actorName} mentioned you`;
+    case 'share':
+      return `${actorName} shared your video`;
+    case 'repost':
+      return `${actorName} reposted your video`;
+    case 'message':
+      return `${actorName} sent you a message`;
+    case 'live_invite':
+      return `${actorName} invited you to LIVE`;
+    case 'gift':
+      return `${actorName} sent you a gift`;
+    case 'earnings':
+      return 'Creator earnings updated';
+    case 'verification':
+      return 'Account verification status updated';
+    case 'security':
+      return 'Security alert on your ARATRADERS account';
+    default:
+      return `${actorName} sent an update`;
+  }
+}
+
 export function pushNotification(
   db: PlatformDatabase,
   payload: Omit<NotificationRecord, 'id' | 'read' | 'createdAt'>
@@ -57,11 +96,15 @@ export function pushNotification(
   };
   db.notifications.unshift(ntf);
   const actor = db.users.find((u) => u.id === payload.actorId);
+  const actorPublic = actor ? toPublicUser(db, actor, payload.recipientId, realtimeHub.getOnlineUserIds()) : null;
+  const actorLabel = actor ? `@${actor.username}` : 'Someone';
+  const summaryText = formatNotificationSummary(actorLabel, payload);
   realtimeHub.sendToUser(payload.recipientId, {
     type: 'notification:new',
+    text: summaryText,
     notification: {
       ...ntf,
-      actor: actor ? toPublicUser(db, actor, payload.recipientId, realtimeHub.getOnlineUserIds()) : null,
+      actor: actorPublic,
     },
   });
 }
@@ -173,6 +216,7 @@ export function registerSocialRoutes(app: Express): void {
       })
       .filter(Boolean);
 
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, stories: activeStories });
   });
 
@@ -221,6 +265,14 @@ export function registerSocialRoutes(app: Express): void {
         };
         db.stories.unshift(story);
         saveDb(db);
+
+        if (story.visibility === 'public') {
+          realtimeHub.broadcastAll({
+            type: 'feed:new_story',
+            storyId: story.id,
+            authorUsername: req.authUser!.username,
+          });
+        }
 
         res.status(201).json({
           ok: true,
@@ -362,6 +414,7 @@ export function registerSocialRoutes(app: Express): void {
       })
       .filter(Boolean);
 
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, rooms });
   });
 
@@ -554,7 +607,7 @@ export function registerSocialRoutes(app: Express): void {
       room.goalProgress = (room.goalProgress || 0) + count;
     }
     saveDb(db);
-    realtimeHub.broadcastToRoom(room.id, {
+    realtimeHub.broadcastToRoomAndHost(room.id, room.hostId, {
       type: 'live:like',
       roomId: room.id,
       likesCount: room.likesCount,
@@ -664,7 +717,46 @@ export function registerSocialRoutes(app: Express): void {
           sender: sender ? toPublicUser(db, sender, viewerId, onlineIds) : null,
         };
       });
-    res.json({ ok: true, messages });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, messages });
+  });
+
+  // Incremental gift-events catch-up endpoint for reconnection recovery & proxy-safe real-time fallback
+  app.get('/api/live/:id/gift-events', (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const room = db.liveRooms.find((r) => r.id === req.params.id);
+    if (!room) {
+      res.status(404).json({ ok: false, error: 'Live room not found.' });
+      return;
+    }
+    const since = Math.max(0, Number(req.query.since || 0));
+    const viewerId = req.authUser?.id || null;
+    const onlineIds = realtimeHub.getOnlineUserIds();
+    const events = (db.liveGiftEvents || [])
+      .filter((e) => e.roomId === room.id && e.createdAt > since)
+      .slice(-50)
+      .map((e) => {
+        const sender = db.users.find((u) => u.id === e.senderId);
+        return {
+          ...e,
+          eventId: e.id,
+          supporterRank: getSupporterRank(room, e.senderId),
+          sender: sender ? toPublicUser(db, sender, viewerId, onlineIds) : null,
+        };
+      });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      roomStatus: room.status,
+      viewerCount: room.status === 'live' ? realtimeHub.getLiveViewerCount(room.id) : 0,
+      likesCount: room.likesCount || 0,
+      totalGiftsCoins: room.totalGiftsCoins || 0,
+      goalProgress: room.goalProgress || 0,
+      goalTarget: room.goalTarget || 20,
+      pkHostScore: room.pkHostScore || 0,
+      pkOpponentScore: room.pkOpponentScore || 0,
+      events,
+    });
   });
 
   app.post('/api/live/:id/messages', requireAuth, rateLimitMiddleware('live_chat', 40), (req: AuthenticatedRequest, res: Response) => {
@@ -730,7 +822,7 @@ export function registerSocialRoutes(app: Express): void {
       supporterRank: getSupporterRank(room, req.authUser!.id),
       sender: toPublicUser(db, req.authUser!, req.authUser!.id, realtimeHub.getOnlineUserIds()),
     };
-    realtimeHub.broadcastToRoom(room.id, { type: 'live:message', roomId: room.id, message: hydrated });
+    realtimeHub.broadcastToRoomAndHost(room.id, room.hostId, { type: 'live:message', roomId: room.id, message: hydrated });
     res.status(201).json({ ok: true, message: hydrated });
   });
 

@@ -32,6 +32,7 @@ import {
   CHUNKS_DIR,
   COVERS_DIR,
   DEFAULT_USER_PREFERENCES,
+  GIFTS_DIR,
   IS_EXTERNAL_DATA_ROOT,
   MESSAGES_DIR,
   POSTERS_DIR,
@@ -72,7 +73,7 @@ const ALLOWED_IMAGE_MIMES: Record<string, string> = {
   'image/webp': '.webp',
 };
 
-const SAFE_MEDIA_FILENAME_RE = /^[a-zA-Z0-9_-]{6,90}\.(mp4|webm|mov|jpg|jpeg|png|webp|ogg|mp3|m4a)$/;
+const SAFE_MEDIA_FILENAME_RE = /^[a-zA-Z0-9_-]{6,90}\.(mp4|webm|mov|jpg|jpeg|png|webp|gif|ogg|mp3|m4a|wav)$/;
 
 function isValidUsername(username: string): boolean {
   return /^[a-z0-9_.]{3,24}$/.test(username);
@@ -108,9 +109,11 @@ function getMimeFromFilename(filename: string): string {
   if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
   if (ext === '.png') return 'image/png';
   if (ext === '.webp') return 'image/webp';
+  if (ext === '.gif') return 'image/gif';
   if (ext === '.ogg') return 'audio/ogg';
   if (ext === '.mp3') return 'audio/mpeg';
   if (ext === '.m4a') return 'audio/mp4';
+  if (ext === '.wav') return 'audio/wav';
   return 'application/octet-stream';
 }
 
@@ -1173,6 +1176,7 @@ async function startServer() {
         recipientId: targetId,
         actorId,
         type: 'follow',
+        text: 'started following you',
       });
     }
     saveDb(db);
@@ -1246,6 +1250,7 @@ async function startServer() {
     const nextOffset = offset + pageSlice.length;
     const hasMore = nextOffset < totalCount;
 
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       videos: hydrated,
@@ -1947,9 +1952,18 @@ async function startServer() {
           }
         }
         saveDb(db);
+        const hydratedNewVideo = hydrateVideo(db, record, req.authUser!.id, realtimeHub.getOnlineUserIds());
+        if (record.status === 'published' && record.visibility === 'public' && hydratedNewVideo) {
+          realtimeHub.broadcastAll({
+            type: 'feed:new_video',
+            videoId: record.id,
+            authorUsername: req.authUser!.username,
+            caption: record.caption,
+          });
+        }
         res.status(201).json({
           ok: true,
-          video: hydrateVideo(db, record, req.authUser!.id, realtimeHub.getOnlineUserIds()),
+          video: hydratedNewVideo,
         });
       });
     }
@@ -2064,9 +2078,18 @@ async function startServer() {
       }
 
       saveDb(db);
+      const hydratedUploaded = hydrateVideo(db, record, req.authUser!.id, realtimeHub.getOnlineUserIds());
+      if (record.status === 'published' && record.visibility === 'public' && hydratedUploaded) {
+        realtimeHub.broadcastAll({
+          type: 'feed:new_video',
+          videoId: record.id,
+          authorUsername: req.authUser!.username,
+          caption: record.caption,
+        });
+      }
       res.status(201).json({
         ok: true,
-        video: hydrateVideo(db, record, req.authUser!.id, realtimeHub.getOnlineUserIds()),
+        video: hydratedUploaded,
       });
     });
   });
@@ -2082,7 +2105,16 @@ async function startServer() {
     video.scheduledAt = null;
     if (video.visibility === 'private') video.visibility = 'public';
     saveDb(db);
-    res.json({ ok: true, video: hydrateVideo(db, video, req.authUser!.id, realtimeHub.getOnlineUserIds()) });
+    const hydratedPub = hydrateVideo(db, video, req.authUser!.id, realtimeHub.getOnlineUserIds());
+    if (video.visibility === 'public' && hydratedPub) {
+      realtimeHub.broadcastAll({
+        type: 'feed:new_video',
+        videoId: video.id,
+        authorUsername: req.authUser!.username,
+        caption: video.caption,
+      });
+    }
+    res.json({ ok: true, video: hydratedPub });
   });
 
   app.delete('/api/videos/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -2605,6 +2637,7 @@ async function startServer() {
 
   // ── Notifications ─────────────────────────────────────────────────────────
   app.get('/api/notifications', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const db = loadDb();
     const userId = req.authUser!.id;
     const onlineIds = realtimeHub.getOnlineUserIds();
@@ -2702,6 +2735,15 @@ async function startServer() {
       return;
     }
     streamRangeFile(req, res, filePath, 'public, max-age=86400');
+  });
+
+  app.get('/api/media/gifts/:filename', (req: Request, res: Response) => {
+    const filePath = resolveConfinedFile(GIFTS_DIR, String(req.params.filename || ''));
+    if (!filePath || !fs.existsSync(filePath)) {
+      res.status(404).end();
+      return;
+    }
+    streamRangeFile(req, res, filePath, 'public, max-age=604800');
   });
 
   for (const [route, dir] of [

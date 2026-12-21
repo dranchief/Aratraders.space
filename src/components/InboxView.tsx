@@ -20,6 +20,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { api, formatRelativeTime } from '../lib/api';
+import { wsClient } from '../lib/ws';
 import type { NotificationItem, PublicUser } from '../types';
 import { Avatar } from './Avatar';
 import { StoriesBar } from './StoriesBar';
@@ -70,8 +71,19 @@ export function InboxView({
       .finally(() => {
         if (active) setLoading(false);
       });
+
+    const unsub = wsClient.subscribe((ev) => {
+      if (ev.type === 'notification:new' && ev.notification) {
+        const incoming = ev.notification as NotificationItem;
+        if (incoming.id && incoming.actor) {
+          setItems((prev) => (prev.some((n) => n.id === incoming.id) ? prev : [incoming, ...prev]));
+        }
+      }
+    });
+
     return () => {
       active = false;
+      unsub();
     };
   }, [currentUser]);
 

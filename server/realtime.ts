@@ -9,6 +9,7 @@ interface ClientSocketMeta {
   userId: string | null;
   username: string | null;
   roomId: string | null;
+  isAlive: boolean;
 }
 
 class RealtimeHub {
@@ -16,6 +17,7 @@ class RealtimeHub {
   private clients = new Map<string, ClientSocketMeta>();
   private userSockets = new Map<string, Set<string>>();
   private roomSockets = new Map<string, Set<string>>();
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
   attach(server: HttpServer): void {
     this.wss = new WebSocketServer({ noServer: true });
@@ -29,6 +31,32 @@ class RealtimeHub {
         this.wss?.emit('connection', ws, req);
       });
     });
+
+    // Keepalive heartbeat prevents cPanel/Apache/Nginx/LiteSpeed proxies from closing idle WebSockets
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+    }
+    this.heartbeatTimer = setInterval(() => {
+      for (const meta of this.clients.values()) {
+        if (!meta.isAlive) {
+          try {
+            meta.ws.terminate();
+          } catch {
+            // ignore
+          }
+          this.cleanupClient(meta);
+          continue;
+        }
+        meta.isAlive = false;
+        if (meta.ws.readyState === WebSocket.OPEN) {
+          try {
+            meta.ws.ping();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }, 25000);
 
     this.wss.on('connection', (ws, req) => {
       const socketId = generateId('ws');
@@ -44,6 +72,7 @@ class RealtimeHub {
         userId: user?.id || null,
         username: user?.username || null,
         roomId: null,
+        isAlive: true,
       };
       this.clients.set(socketId, meta);
 
@@ -51,14 +80,20 @@ class RealtimeHub {
         this.bindUser(socketId, meta.userId);
       }
 
+      ws.on('pong', () => {
+        meta.isAlive = true;
+      });
+
       this.sendJson(ws, {
         type: 'ws:ready',
         socketId,
         authenticated: Boolean(meta.userId),
+        userId: meta.userId,
         onlineUserIds: this.getOnlineUserIdsArray(),
       });
 
       ws.on('message', (raw) => {
+        meta.isAlive = true;
         try {
           const msg = JSON.parse(String(raw || '{}')) as Record<string, unknown>;
           this.handleMessage(meta, msg);
@@ -68,6 +103,10 @@ class RealtimeHub {
       });
 
       ws.on('close', () => {
+        this.cleanupClient(meta);
+      });
+
+      ws.on('error', () => {
         this.cleanupClient(meta);
       });
     });
@@ -86,21 +125,25 @@ class RealtimeHub {
     }
   }
 
+  private unbindUser(meta: ClientSocketMeta): void {
+    if (!meta.userId) return;
+    const set = this.userSockets.get(meta.userId);
+    if (set) {
+      set.delete(meta.socketId);
+      if (set.size === 0) {
+        this.userSockets.delete(meta.userId);
+        this.broadcastAll({ type: 'presence:update', userId: meta.userId, online: false });
+      }
+    }
+  }
+
   private cleanupClient(meta: ClientSocketMeta): void {
+    if (!this.clients.has(meta.socketId)) return;
     if (meta.roomId) {
       this.leaveLiveRoom(meta);
     }
     this.clients.delete(meta.socketId);
-    if (meta.userId) {
-      const set = this.userSockets.get(meta.userId);
-      if (set) {
-        set.delete(meta.socketId);
-        if (set.size === 0) {
-          this.userSockets.delete(meta.userId);
-          this.broadcastAll({ type: 'presence:update', userId: meta.userId, online: false });
-        }
-      }
-    }
+    this.unbindUser(meta);
   }
 
   private sendJson(ws: WebSocket, payload: unknown): void {
@@ -109,7 +152,7 @@ class RealtimeHub {
     }
   }
 
-  private broadcastAll(payload: unknown): void {
+  broadcastAll(payload: unknown): void {
     const serialized = JSON.stringify(payload);
     for (const c of this.clients.values()) {
       if (c.ws.readyState === WebSocket.OPEN) {
@@ -143,6 +186,34 @@ class RealtimeHub {
     }
   }
 
+  // Broadcast to every socket in the room AND guarantee the host's authenticated sockets receive it even mid-reconnect
+  broadcastToRoomAndHost(roomId: string, hostUserId: string, payload: unknown): void {
+    const sentSockets = new Set<string>();
+    const serialized = JSON.stringify(payload);
+
+    const roomSet = this.roomSockets.get(roomId);
+    if (roomSet) {
+      for (const sid of roomSet) {
+        const client = this.clients.get(sid);
+        if (client && client.ws.readyState === WebSocket.OPEN) {
+          client.ws.send(serialized);
+          sentSockets.add(sid);
+        }
+      }
+    }
+
+    const hostSockets = this.userSockets.get(hostUserId);
+    if (hostSockets) {
+      for (const sid of hostSockets) {
+        if (sentSockets.has(sid)) continue;
+        const client = this.clients.get(sid);
+        if (client && client.ws.readyState === WebSocket.OPEN) {
+          client.ws.send(serialized);
+        }
+      }
+    }
+  }
+
   getOnlineUserIds(): Set<string> {
     return new Set(this.userSockets.keys());
   }
@@ -164,6 +235,28 @@ class RealtimeHub {
       if (client?.userId) seen.add(client.userId);
     }
     return Array.from(seen);
+  }
+
+  private findHostSocketInRoom(roomId: string, hostId: string): ClientSocketMeta | null {
+    const roomSet = this.roomSockets.get(roomId);
+    if (roomSet) {
+      for (const sid of roomSet) {
+        const c = this.clients.get(sid);
+        if (c && c.userId === hostId && c.ws.readyState === WebSocket.OPEN) {
+          return c;
+        }
+      }
+    }
+    const userSet = this.userSockets.get(hostId);
+    if (userSet) {
+      for (const sid of userSet) {
+        const c = this.clients.get(sid);
+        if (c && c.ws.readyState === WebSocket.OPEN) {
+          return c;
+        }
+      }
+    }
+    return null;
   }
 
   private leaveLiveRoom(meta: ClientSocketMeta): void {
@@ -188,13 +281,27 @@ class RealtimeHub {
   private handleMessage(meta: ClientSocketMeta, msg: Record<string, unknown>): void {
     const type = String(msg.type || '');
 
-    if (type === 'auth' && typeof msg.token === 'string') {
-      const user = resolveUserByRawToken(msg.token);
-      if (user) {
-        meta.userId = user.id;
-        meta.username = user.username;
-        this.bindUser(meta.socketId, user.id);
-        this.sendJson(meta.ws, { type: 'ws:authenticated', userId: user.id });
+    if (type === 'ws:ping') {
+      this.sendJson(meta.ws, { type: 'ws:pong', ts: Date.now() });
+      return;
+    }
+
+    if (type === 'auth') {
+      if (typeof msg.token === 'string' && msg.token.trim()) {
+        const user = resolveUserByRawToken(msg.token);
+        if (user) {
+          if (meta.userId && meta.userId !== user.id) {
+            this.unbindUser(meta);
+          }
+          meta.userId = user.id;
+          meta.username = user.username;
+          this.bindUser(meta.socketId, user.id);
+          this.sendJson(meta.ws, { type: 'ws:authenticated', userId: user.id });
+        }
+      } else {
+        this.unbindUser(meta);
+        meta.userId = null;
+        meta.username = null;
       }
       return;
     }
@@ -203,7 +310,10 @@ class RealtimeHub {
       const roomId = msg.roomId.trim();
       const db = loadDb();
       const room = db.liveRooms.find((r) => r.id === roomId && r.status === 'live');
-      if (!room) return;
+      if (!room) {
+        this.sendJson(meta.ws, { type: 'live:not_active', roomId });
+        return;
+      }
       if (meta.userId && room.blockedUserIds.includes(meta.userId)) {
         this.sendJson(meta.ws, { type: 'live:blocked', roomId });
         return;
@@ -232,7 +342,18 @@ class RealtimeHub {
         }
       }
       if (dirty) saveDb(db);
-      this.broadcastToRoom(roomId, {
+
+      const hostSocket = this.findHostSocketInRoom(roomId, room.hostId);
+      this.sendJson(meta.ws, {
+        type: 'live:joined',
+        roomId,
+        socketId: meta.socketId,
+        viewerCount: count,
+        hostOnline: Boolean(hostSocket),
+        hostSocketId: hostSocket?.socketId || null,
+      });
+
+      this.broadcastToRoomAndHost(roomId, room.hostId, {
         type: 'live:viewers',
         roomId,
         viewerCount: count,
@@ -243,19 +364,47 @@ class RealtimeHub {
       return;
     }
 
+    // Viewer explicitly asks host to initiate/re-initiate WebRTC stream (fixes late join & reconnect black screen)
+    if (type === 'live:rtc_request' && typeof msg.roomId === 'string') {
+      const roomId = msg.roomId.trim();
+      const db = loadDb();
+      const room = db.liveRooms.find((r) => r.id === roomId && r.status === 'live');
+      if (!room) return;
+      if (meta.roomId !== roomId) {
+        meta.roomId = roomId;
+        let set = this.roomSockets.get(roomId);
+        if (!set) {
+          set = new Set();
+          this.roomSockets.set(roomId, set);
+        }
+        set.add(meta.socketId);
+      }
+      if (meta.userId === room.hostId) return;
+      const hostSocket = this.findHostSocketInRoom(roomId, room.hostId);
+      if (hostSocket && hostSocket.socketId !== meta.socketId) {
+        this.sendJson(hostSocket.ws, {
+          type: 'live:rtc_request',
+          roomId,
+          viewerSocketId: meta.socketId,
+          viewerUserId: meta.userId,
+        });
+      }
+      return;
+    }
+
     if (type === 'live:leave') {
       this.leaveLiveRoom(meta);
       return;
     }
 
-    // Real WebRTC Signaling (Offer / Answer / ICE) strictly confined to members in the same room
+    // Real WebRTC Signaling (Offer / Answer / ICE) strictly confined to members in the same LIVE room
     if (
       (type === 'webrtc:offer' || type === 'webrtc:answer' || type === 'webrtc:ice') &&
       typeof msg.targetSocketId === 'string' &&
       meta.roomId
     ) {
       const target = this.clients.get(msg.targetSocketId);
-      if (target && target.roomId === meta.roomId) {
+      if (target && target.socketId !== meta.socketId && target.roomId === meta.roomId) {
         this.sendJson(target.ws, {
           type,
           roomId: meta.roomId,

@@ -138,6 +138,7 @@ export interface StorageHealthSummary {
     posters: { files: number; bytes: number };
     voiceovers: { files: number; bytes: number };
     avatars: { files: number; bytes: number };
+    gifts?: { files: number; bytes: number };
   };
   backupsCount: number;
   latestBackupAt: number | null;
@@ -305,13 +306,85 @@ export interface DirectMessageItem {
   sender: PublicUser | null;
 }
 
+export type GiftCategory = 'basic' | 'premium' | 'super' | 'seasonal' | 'custom';
+export type GiftAnimationStyle = 'basic' | 'premium' | 'super' | 'cosmic';
+export type GiftDisplayStyle = 'pill' | 'banner' | 'fullscreen';
+export type GiftRarity = 'common' | 'rare' | 'epic' | 'legendary' | 'mythic';
+
 export interface GiftItem {
   id: string;
   name: string;
   icon: string;
   coinCost: number;
   animationType: 'sparkle' | 'burst' | 'crown' | 'rocket';
+  category?: GiftCategory;
+  thumbnailUrl?: string | null;
+  animationAssetUrl?: string | null;
+  soundAssetUrl?: string | null;
+  animationStyle?: GiftAnimationStyle;
+  effectKey?: string;
+  durationMs?: number;
+  priority?: number;
+  displayStyle?: GiftDisplayStyle;
+  rarity?: GiftRarity;
+  eventTag?: string | null;
+  startsAt?: number | null;
+  endsAt?: number | null;
+  sortOrder?: number;
   enabled: boolean;
+}
+
+export interface LiveGiftEventItem {
+  eventId: string;
+  id?: string;
+  roomId: string;
+  senderId: string;
+  recipientId: string;
+  giftId: string;
+  giftName: string;
+  giftIcon: string;
+  giftCategory: GiftCategory;
+  animationStyle: GiftAnimationStyle;
+  effectKey: string;
+  displayStyle: GiftDisplayStyle;
+  rarity: GiftRarity;
+  durationMs: number;
+  priority: number;
+  thumbnailUrl?: string | null;
+  animationAssetUrl?: string | null;
+  soundAssetUrl?: string | null;
+  quantity: number;
+  unitCoinCost: number;
+  totalCoins: number;
+  creatorEarningsCoins?: number;
+  comboCount: number;
+  comboKey: string;
+  supporterRank?: number | null;
+  createdAt: number;
+  sender: PublicUser | null;
+  isLocalPreview?: boolean;
+}
+
+export interface GiftAnalyticsResponse {
+  summary: {
+    totalGiftEvents: number;
+    totalGiftQuantity: number;
+    totalCoinsVolume: number;
+    creatorEarningsCoins: number;
+    platformCommissionCoins: number;
+    activeCatalogCount: number;
+    totalCatalogCount: number;
+  };
+  topGifts: Array<{
+    giftId: string;
+    giftName: string;
+    giftIcon: string;
+    totalQuantity: number;
+    totalCoins: number;
+    creatorEarningsCoins: number;
+    platformCommissionCoins: number;
+    eventsCount: number;
+  }>;
 }
 
 export interface CoinPack {

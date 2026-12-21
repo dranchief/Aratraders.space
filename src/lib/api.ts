@@ -4,9 +4,11 @@ import type {
   ConversationItem,
   DatabaseBackupItem,
   DirectMessageItem,
+  GiftAnalyticsResponse,
   GiftItem,
   HashtagStat,
   LiveEndReport,
+  LiveGiftEventItem,
   LiveMessageItem,
   LiveRoomItem,
   LiveViewerItem,
@@ -568,6 +570,19 @@ export const api = {
     apiRequest<{ ok: true; messages: Array<LiveMessageItem & { supporterRank?: number | null }> }>(
       `/api/live/${encodeURIComponent(roomId)}/messages`
     ),
+  getLiveGiftEvents: (roomId: string, since = 0) =>
+    apiRequest<{
+      ok: true;
+      roomStatus: 'live' | 'ended';
+      viewerCount: number;
+      likesCount: number;
+      totalGiftsCoins: number;
+      goalProgress: number;
+      goalTarget: number;
+      pkHostScore: number;
+      pkOpponentScore: number;
+      events: LiveGiftEventItem[];
+    }>(`/api/live/${encodeURIComponent(roomId)}/gift-events?since=${encodeURIComponent(String(since))}`),
   sendLiveMessage: (roomId: string, text: string) =>
     apiRequest<{ ok: true; message: LiveMessageItem & { supporterRank?: number | null } }>(
       `/api/live/${encodeURIComponent(roomId)}/messages`,
@@ -642,10 +657,18 @@ export const api = {
     apiRequest<{
       ok: true;
       gifts: GiftItem[];
+      favoriteGiftIds?: string[];
+      recentGiftIds?: string[];
+      popularGiftIds?: string[];
       coinPacks: CoinPack[];
       creatorSharePercent: number;
       coinRateUsdCentsPer100: number;
     }>('/api/wallet/catalog'),
+  toggleFavoriteGift: (giftId: string) =>
+    apiRequest<{ ok: true; favorited: boolean; favoriteGiftIds: string[] }>('/api/gifts/favorite', {
+      method: 'POST',
+      body: { giftId },
+    }),
   getWalletSummary: () =>
     apiRequest<{
       ok: true;
@@ -668,7 +691,7 @@ export const api = {
     quantity?: number;
     idempotencyKey?: string;
   }) =>
-    apiRequest<{ ok: true; coinBalance: number }>('/api/gifts/send', {
+    apiRequest<{ ok: true; coinBalance: number; giftEvent?: LiveGiftEventItem | null }>('/api/gifts/send', {
       method: 'POST',
       body: {
         ...payload,
@@ -823,8 +846,27 @@ export const api = {
       method: 'POST',
       body: { approve, note },
     }),
-  adminCreateGift: (payload: { name: string; icon: string; coinCost: number; animationType: string }) =>
+  adminCreateGift: (payload: Partial<GiftItem> & { name: string; coinCost: number }) =>
     apiRequest<{ ok: true; gift: GiftItem }>('/api/admin/gifts', { method: 'POST', body: payload }),
+  adminUpdateGift: (id: string, payload: Partial<GiftItem>) =>
+    apiRequest<{ ok: true; gift: GiftItem }>(`/api/admin/gifts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: payload,
+    }),
+  adminDeleteGift: (id: string) =>
+    apiRequest<{ ok: true; gift: GiftItem }>(`/api/admin/gifts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  adminUploadGiftAsset: (file: File) => {
+    const fd = new FormData();
+    fd.append('asset', file, file.name);
+    return apiRequest<{ ok: true; url: string; kind: 'image' | 'animation' | 'audio'; filename: string }>(
+      '/api/admin/gifts/upload-asset',
+      { method: 'POST', body: fd, isFormData: true }
+    );
+  },
+  adminGetGiftAnalytics: () =>
+    apiRequest<{ ok: true } & GiftAnalyticsResponse>('/api/admin/gifts/analytics'),
   adminUpdateSettings: (payload: {
     categories?: string[];
     featuredHashtags?: string[];

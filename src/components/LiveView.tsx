@@ -30,15 +30,19 @@ import {
 } from 'lucide-react';
 import { api, formatCompactCount } from '../lib/api';
 import { wsClient, type WsEventPayload } from '../lib/ws';
+import { giftAudio } from '../lib/giftAudio';
 import type {
   GiftItem,
   LiveEndReport,
+  LiveGiftEventItem,
   LiveMessageItem,
   LiveRoomItem,
   LiveViewerItem,
   PublicUser,
 } from '../types';
 import { Avatar } from './Avatar';
+import { LiveGiftEngine } from './LiveGiftEngine';
+import { LiveGiftShop } from './LiveGiftShop';
 
 interface LiveViewProps {
   currentUser: PublicUser | null;
@@ -56,20 +60,17 @@ interface FloatingHeart {
   color: string;
 }
 
-interface QueuedGiftBanner {
-  id: string;
-  senderName: string;
-  senderAvatar: string | null;
-  giftName: string;
-  giftIcon: string;
-  quantity: number;
-  totalCost: number;
-  animationType: string;
-}
-
 const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+  ],
+  iceCandidatePoolSize: 4,
 };
+
+const REDUCED_FX_KEY = 'aratraders_live_reduced_fx';
 
 const LIVE_CATEGORIES = ['All', 'General', 'Music', 'Comedy', 'Gaming', 'Sports', 'Education', 'Tech', 'Travel', 'Fashion'];
 const HEART_COLORS = ['#fe2c55', '#ff6b81', '#ffd166', '#25f4ee', '#ff8fab'];
@@ -82,27 +83,6 @@ function formatDuration(sec: number): string {
   if (h > 0) return `${h}h${String(m).padStart(2, '0')}m`;
   if (m > 0) return `${m}m${String(rem).padStart(2, '0')}s`;
   return `${rem}s`;
-}
-
-function playGiftChime(): void {
-  try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(587.33, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(1046.5, ctx.currentTime + 0.18);
-    gain.gain.setValueAtTime(0.08, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.36);
-  } catch {
-    // ignore audio autoplay restriction
-  }
 }
 
 export function LiveView({
@@ -121,10 +101,18 @@ export function LiveView({
   const [messages, setMessages] = useState<Array<LiveMessageItem & { supporterRank?: number | null }>>([]);
   const [chatInput, setChatInput] = useState('');
   const [gifts, setGifts] = useState<GiftItem[]>([]);
-  const [selectedGiftId, setSelectedGiftId] = useState<string>('');
-  const [giftQty, setGiftQty] = useState<number>(1);
-  const [giftTab, setGiftTab] = useState<'gifts' | 'interactive' | 'exclusive'>('gifts');
-  const [giftSoundOn, setGiftSoundOn] = useState(true);
+  const [popularGiftIds, setPopularGiftIds] = useState<string[]>([]);
+  const [favoriteGiftIds, setFavoriteGiftIds] = useState<string[]>([]);
+  const [recentGiftIds, setRecentGiftIds] = useState<string[]>([]);
+  const [giftSoundMuted, setGiftSoundMuted] = useState(() => giftAudio.isMuted());
+  const [giftSoundVolume, setGiftSoundVolume] = useState(() => giftAudio.getVolume());
+  const [reducedEffects, setReducedEffects] = useState(() => {
+    try {
+      return localStorage.getItem(REDUCED_FX_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
 
   // Panels / Sheets
   const [giftOpen, setGiftOpen] = useState(false);
@@ -163,12 +151,13 @@ export function LiveView({
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [starting, setStarting] = useState(false);
 
-  // Gift animation queue & floating hearts
-  const [giftQueue, setGiftQueue] = useState<QueuedGiftBanner[]>([]);
-  const [activeGiftBanner, setActiveGiftBanner] = useState<QueuedGiftBanner | null>(null);
+  // Gift animation engine queue & floating hearts
+  const [incomingGiftEvents, setIncomingGiftEvents] = useState<LiveGiftEventItem[]>([]);
   const [hearts, setHearts] = useState<FloatingHeart[]>([]);
   const pendingLikesRef = useRef(0);
   const likeFlushTimerRef = useRef<number | null>(null);
+  const lastGiftEventTsRef = useRef<number>(Date.now());
+  const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
 
   // Live elapsed clock & PK countdown
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -206,19 +195,36 @@ export function LiveView({
     };
   }, [activeRoom, onActiveRoomChange]);
 
-  // Process Gift Queue smoothly one-by-one
-  useEffect(() => {
-    if (activeGiftBanner || giftQueue.length === 0) return;
-    const [next, ...rest] = giftQueue;
-    setActiveGiftBanner(next);
-    setGiftQueue(rest);
-    if (giftSoundOn) playGiftChime();
-    const duration = ['rocket', 'crown'].includes(next.animationType) || next.totalCost >= 500 ? 4500 : 3200;
-    const timer = window.setTimeout(() => {
-      setActiveGiftBanner(null);
-    }, duration);
-    return () => window.clearTimeout(timer);
-  }, [activeGiftBanner, giftQueue, giftSoundOn]);
+  const enqueueGiftEvent = (ev: LiveGiftEventItem) => {
+    setIncomingGiftEvents((prev) => [...prev, ev]);
+  };
+
+  const handleToggleGiftSound = () => {
+    const next = !giftSoundMuted;
+    giftAudio.setMuted(next);
+    setGiftSoundMuted(next);
+  };
+
+  const handleChangeGiftVolume = (vol: number) => {
+    giftAudio.setVolume(vol);
+    setGiftSoundVolume(vol);
+    if (vol > 0 && giftSoundMuted) {
+      giftAudio.setMuted(false);
+      setGiftSoundMuted(false);
+    }
+  };
+
+  const handleToggleReducedEffects = () => {
+    setReducedEffects((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(REDUCED_FX_KEY, next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
 
   // Elapsed LIVE timer & PK countdown
   useEffect(() => {
@@ -249,7 +255,9 @@ export function LiveView({
       const [liveRes, catRes] = await Promise.all([api.getLiveRooms(false), api.getWalletCatalog()]);
       setRooms(liveRes.rooms);
       setGifts(catRes.gifts);
-      if (!selectedGiftId && catRes.gifts[0]) setSelectedGiftId(catRes.gifts[0].id);
+      setPopularGiftIds(catRes.popularGiftIds || []);
+      setFavoriteGiftIds(catRes.favoriteGiftIds || []);
+      setRecentGiftIds(catRes.recentGiftIds || []);
     } catch {
       setRooms([]);
     } finally {
@@ -357,14 +365,41 @@ export function LiveView({
     }
   };
 
-  // WebSocket real-time synchronization & WebRTC signaling for active room
+  // WebSocket real-time synchronization, reliable WebRTC signaling & gift catch-up sync
   useEffect(() => {
     if (!activeRoom) return;
+    const roomId = activeRoom.id;
+    const isHostRoom = activeRoom.isHost;
+    lastGiftEventTsRef.current = Date.now() - 2000;
+    pendingIceRef.current.clear();
+
     wsClient.connect();
-    wsClient.send({ type: 'live:join', roomId: activeRoom.id });
+    wsClient.joinLiveRoom(roomId);
+
+    const flushPendingIce = async (socketId: string, pc: RTCPeerConnection) => {
+      const queued = pendingIceRef.current.get(socketId);
+      if (!queued || queued.length === 0) return;
+      pendingIceRef.current.delete(socketId);
+      for (const candidate of queued) {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+      }
+    };
 
     const createOfferForViewer = async (viewerSocketId: string) => {
       if (!localStreamRef.current) return;
+      if (!viewerSocketId || viewerSocketId === wsClient.getSocketId()) return;
+
+      // Close any stale connection for this viewer before negotiating a fresh offer
+      const prevPc = peerMapRef.current.get(viewerSocketId);
+      if (prevPc) {
+        try {
+          prevPc.close();
+        } catch {
+          // ignore
+        }
+        peerMapRef.current.delete(viewerSocketId);
+      }
+
       const pc = new RTCPeerConnection(RTC_CONFIG);
       peerMapRef.current.set(viewerSocketId, pc);
       localStreamRef.current.getTracks().forEach((track) => {
@@ -379,6 +414,11 @@ export function LiveView({
           });
         }
       };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          peerMapRef.current.delete(viewerSocketId);
+        }
+      };
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       wsClient.send({
@@ -388,14 +428,108 @@ export function LiveView({
       });
     };
 
-    const unsub = wsClient.subscribe(async (ev: WsEventPayload) => {
-      if (ev.roomId && ev.roomId !== activeRoom.id) return;
+    const syncMissedGifts = async () => {
+      try {
+        const res = await api.getLiveGiftEvents(roomId, lastGiftEventTsRef.current);
+        if (res.events && res.events.length > 0) {
+          let maxTs = lastGiftEventTsRef.current;
+          for (const gEv of res.events) {
+            if (gEv.createdAt > maxTs) maxTs = gEv.createdAt;
+            enqueueGiftEvent(gEv);
+          }
+          lastGiftEventTsRef.current = maxTs;
+        }
+        setActiveRoom((prev) =>
+          prev
+            ? {
+                ...prev,
+                totalGiftsCoins: Math.max(prev.totalGiftsCoins, res.totalGiftsCoins ?? 0),
+                likesCount: Math.max(prev.likesCount || 0, res.likesCount ?? 0),
+                viewerCount: Math.max(1, res.viewerCount ?? prev.viewerCount),
+                pkHostScore: typeof res.pkHostScore === 'number' ? res.pkHostScore : prev.pkHostScore,
+                pkOpponentScore:
+                  typeof res.pkOpponentScore === 'number' ? res.pkOpponentScore : prev.pkOpponentScore,
+                goalProgress: typeof res.goalProgress === 'number' ? res.goalProgress : prev.goalProgress,
+              }
+            : prev
+        );
+      } catch {
+        // Ignore transient network hiccups
+      }
+    };
 
-      if (ev.type === 'live:viewers') {
+    // Viewer WebRTC stream request retry loop (eliminates late-join / proxy race black screens)
+    let rtcRetries = 0;
+    const requestStreamFromHost = () => {
+      if (isHostRoom) return;
+      const hasLiveVideo =
+        remoteVideoRef.current &&
+        remoteVideoRef.current.srcObject instanceof MediaStream &&
+        remoteVideoRef.current.srcObject.getTracks().some((t) => t.readyState === 'live');
+      if (hasLiveVideo) return;
+      wsClient.send({ type: 'live:rtc_request', roomId });
+    };
+
+    const rtcRetryTimer: number | null = !isHostRoom
+      ? window.setInterval(() => {
+          rtcRetries += 1;
+          if (rtcRetries > 5) {
+            if (rtcRetryTimer !== null) window.clearInterval(rtcRetryTimer);
+            return;
+          }
+          requestStreamFromHost();
+        }, 3200)
+      : null;
+
+    // Periodic lightweight catch-up sync so gifts ALWAYS reach host & viewers even on flaky proxies
+    const giftCatchupTimer = window.setInterval(() => {
+      void syncMissedGifts();
+    }, 3500);
+
+    const unsub = wsClient.subscribe(async (ev: WsEventPayload) => {
+      if (ev.type === 'ws:ready') {
+        void syncMissedGifts();
+        if (!isHostRoom) {
+          window.setTimeout(requestStreamFromHost, 350);
+        }
+        return;
+      }
+
+      if (ev.roomId && ev.roomId !== roomId) return;
+
+      if (ev.type === 'live:joined') {
+        if (typeof ev.viewerCount === 'number') {
+          setActiveRoom((prev) => (prev ? { ...prev, viewerCount: ev.viewerCount as number } : prev));
+        }
+        if (!isHostRoom) {
+          setWebrtcStatus(ev.hostOnline ? 'Connecting video...' : 'Live chat active');
+          if (ev.hostOnline) {
+            window.setTimeout(requestStreamFromHost, 200);
+          }
+        }
+      } else if (ev.type === 'live:rtc_request') {
+        if (
+          isHostRoom &&
+          typeof ev.fromSocketId === 'string' &&
+          ev.fromSocketId !== wsClient.getSocketId() &&
+          localStreamRef.current
+        ) {
+          try {
+            await createOfferForViewer(ev.fromSocketId);
+          } catch {
+            // ignore transient peer failure
+          }
+        }
+      } else if (ev.type === 'live:viewers') {
         const viewerCount = typeof ev.viewerCount === 'number' ? ev.viewerCount : activeRoom.viewerCount;
         setActiveRoom((prev) => (prev ? { ...prev, viewerCount } : prev));
-        void loadViewersAndRankings(activeRoom.id);
-        if (activeRoom.isHost && typeof ev.joinedSocketId === 'string' && localStreamRef.current) {
+        void loadViewersAndRankings(roomId);
+        if (
+          isHostRoom &&
+          typeof ev.joinedSocketId === 'string' &&
+          ev.joinedSocketId !== wsClient.getSocketId() &&
+          localStreamRef.current
+        ) {
           try {
             await createOfferForViewer(ev.joinedSocketId);
           } catch {
@@ -423,26 +557,48 @@ export function LiveView({
         const msg = ev.message as LiveMessageItem & { supporterRank?: number | null };
         setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-119), msg]));
       } else if (ev.type === 'live:gift') {
-        const gift = ev.gift as GiftItem & { quantity?: number; totalCost?: number };
-        const sender = ev.sender as PublicUser | undefined;
         const msg = ev.message as (LiveMessageItem & { supporterRank?: number | null }) | undefined;
         if (msg) {
           setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-119), msg]));
         }
-        if (gift) {
-          setGiftQueue((prev) => [
-            ...prev.slice(-8),
-            {
-              id: `${Date.now()}_${Math.random()}`,
-              senderName: sender?.displayName || sender?.username || 'Supporter',
-              senderAvatar: sender?.avatarUrl || null,
+        const hydrated = ev.giftEvent as LiveGiftEventItem | undefined;
+        if (hydrated && hydrated.eventId) {
+          if (hydrated.createdAt > lastGiftEventTsRef.current) {
+            lastGiftEventTsRef.current = hydrated.createdAt;
+          }
+          enqueueGiftEvent(hydrated);
+        } else {
+          const gift = ev.gift as GiftItem & { quantity?: number; totalCost?: number };
+          const sender = ev.sender as PublicUser | undefined;
+          if (gift) {
+            const nowTs = Date.now();
+            enqueueGiftEvent({
+              eventId: (ev.eventId as string) || `ws_${nowTs}_${Math.random()}`,
+              roomId,
+              senderId: sender?.id || 'unknown',
+              recipientId: activeRoom.host.id,
+              giftId: gift.id,
               giftName: gift.name,
               giftIcon: gift.icon,
+              giftCategory: gift.category || 'basic',
+              animationStyle: gift.animationStyle || 'basic',
+              effectKey: gift.effectKey || 'rose',
+              displayStyle: gift.displayStyle || 'pill',
+              rarity: gift.rarity || 'common',
+              durationMs: gift.durationMs || 3200,
+              priority: gift.priority || 20,
+              thumbnailUrl: gift.thumbnailUrl || null,
+              animationAssetUrl: gift.animationAssetUrl || null,
+              soundAssetUrl: gift.soundAssetUrl || null,
               quantity: gift.quantity || 1,
-              totalCost: gift.totalCost || gift.coinCost,
-              animationType: gift.animationType,
-            },
-          ]);
+              unitCoinCost: gift.coinCost,
+              totalCoins: gift.totalCost || gift.coinCost,
+              comboCount: gift.quantity || 1,
+              comboKey: `${sender?.id || 'u'}:${gift.id}`,
+              createdAt: nowTs,
+              sender: sender || null,
+            });
+          }
         }
         setActiveRoom((prev) =>
           prev
@@ -480,15 +636,15 @@ export function LiveView({
             : prev
         );
       } else if (ev.type === 'live:guest_request') {
-        void loadViewersAndRankings(activeRoom.id);
-        if (activeRoom.isHost) {
+        void loadViewersAndRankings(roomId);
+        if (isHostRoom) {
           const reqUser = ev.requester as PublicUser | undefined;
           onNotify(`@${reqUser?.username || 'A viewer'} requested to join as a guest.`);
         }
       } else if (ev.type === 'live:guest_update') {
         const guestIds = Array.isArray(ev.guestIds) ? (ev.guestIds as string[]) : [];
         setActiveRoom((prev) => (prev ? { ...prev, guestIds } : prev));
-        void loadViewersAndRankings(activeRoom.id);
+        void loadViewersAndRankings(roomId);
       } else if (ev.type === 'live:pk_update') {
         setActiveRoom((prev) =>
           prev
@@ -510,7 +666,15 @@ export function LiveView({
         leaveRoom();
         if (rep) setEndReport(rep);
         void loadRooms();
-      } else if (ev.type === 'webrtc:offer' && !activeRoom.isHost && typeof ev.fromSocketId === 'string') {
+      } else if (ev.type === 'webrtc:offer' && !isHostRoom && typeof ev.fromSocketId === 'string') {
+        const existingPc = peerMapRef.current.get(ev.fromSocketId);
+        if (existingPc) {
+          try {
+            existingPc.close();
+          } catch {
+            // ignore
+          }
+        }
         const pc = new RTCPeerConnection(RTC_CONFIG);
         peerMapRef.current.set(ev.fromSocketId, pc);
         pc.ontrack = (trackEv) => {
@@ -529,8 +693,17 @@ export function LiveView({
             });
           }
         };
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === 'connected') {
+            setWebrtcStatus('LIVE');
+          } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+            setWebrtcStatus('Reconnecting...');
+            window.setTimeout(requestStreamFromHost, 1200);
+          }
+        };
         try {
           await pc.setRemoteDescription(new RTCSessionDescription(ev.payload as RTCSessionDescriptionInit));
+          await flushPendingIce(ev.fromSocketId, pc);
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
           wsClient.send({
@@ -539,32 +712,41 @@ export function LiveView({
             payload: answer,
           });
         } catch {
-          setWebrtcStatus('Connected (chat active)');
+          setWebrtcStatus('Live chat active');
         }
       } else if (ev.type === 'webrtc:answer' && typeof ev.fromSocketId === 'string') {
         const pc = peerMapRef.current.get(ev.fromSocketId);
         if (pc) {
           await pc.setRemoteDescription(new RTCSessionDescription(ev.payload as RTCSessionDescriptionInit)).catch(() => {});
+          await flushPendingIce(ev.fromSocketId, pc);
         }
-      } else if (ev.type === 'webrtc:ice' && typeof ev.fromSocketId === 'string') {
+      } else if (ev.type === 'webrtc:ice' && typeof ev.fromSocketId === 'string' && ev.payload) {
         const pc = peerMapRef.current.get(ev.fromSocketId);
-        if (pc && ev.payload) {
-          await pc.addIceCandidate(new RTCIceCandidate(ev.payload as RTCIceCandidateInit)).catch(() => {});
+        const candidate = ev.payload as RTCIceCandidateInit;
+        if (pc && pc.remoteDescription) {
+          await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+        } else {
+          const list = pendingIceRef.current.get(ev.fromSocketId) || [];
+          list.push(candidate);
+          pendingIceRef.current.set(ev.fromSocketId, list.slice(-40));
         }
       }
     });
 
     return () => {
       unsub();
-      wsClient.send({ type: 'live:leave' });
+      if (rtcRetryTimer) window.clearInterval(rtcRetryTimer);
+      window.clearInterval(giftCatchupTimer);
+      wsClient.leaveLiveRoom();
     };
   }, [activeRoom?.id]);
 
   const leaveRoom = () => {
-    wsClient.send({ type: 'live:leave' });
+    wsClient.leaveLiveRoom();
     cleanupMediaAndPeers();
     setActiveRoom(null);
     setMessages([]);
+    setIncomingGiftEvents([]);
     setGiftOpen(false);
     setHostToolsOpen(false);
     setViewersPanelOpen(null);
@@ -793,32 +975,110 @@ export function LiveView({
     }
   };
 
-  const handleSendGift = async (giftIdOverride?: string, qtyOverride?: number) => {
+  const handleLocalPreviewGift = (gift: GiftItem, qty: number) => {
+    if (!activeRoom) return;
+    setGiftOpen(false);
+    const nowTs = Date.now();
+    // Local-only preview: NEVER calls backend or broadcasts to room
+    enqueueGiftEvent({
+      eventId: `preview_${gift.id}_${nowTs}`,
+      roomId: activeRoom.id,
+      senderId: currentUser?.id || 'preview',
+      recipientId: activeRoom.host.id,
+      giftId: gift.id,
+      giftName: gift.name,
+      giftIcon: gift.icon,
+      giftCategory: gift.category || 'basic',
+      animationStyle: gift.animationStyle || 'basic',
+      effectKey: gift.effectKey || 'rose',
+      displayStyle: gift.displayStyle || 'pill',
+      rarity: gift.rarity || 'common',
+      durationMs: gift.durationMs || 3600,
+      priority: (gift.priority || 50) + 100,
+      thumbnailUrl: gift.thumbnailUrl || null,
+      animationAssetUrl: gift.animationAssetUrl || null,
+      soundAssetUrl: gift.soundAssetUrl || null,
+      quantity: qty,
+      unitCoinCost: gift.coinCost,
+      totalCoins: gift.coinCost * qty,
+      comboCount: qty,
+      comboKey: `preview:${gift.id}`,
+      createdAt: nowTs,
+      sender: currentUser || {
+        id: 'preview',
+        username: 'preview',
+        displayName: 'You (Preview)',
+        bio: '',
+        avatarUrl: null,
+        verified: false,
+        role: 'user',
+        status: 'active',
+        followersCount: 0,
+        followingCount: 0,
+        totalLikes: 0,
+        videosCount: 0,
+        createdAt: nowTs,
+      },
+      isLocalPreview: true,
+    });
+  };
+
+  const handleToggleFavoriteGift = async (giftId: string) => {
+    if (!currentUser) {
+      onRequireAuth();
+      return;
+    }
+    try {
+      const res = await api.toggleFavoriteGift(giftId);
+      setFavoriteGiftIds(res.favoriteGiftIds);
+    } catch {
+      // ignore transient failure
+    }
+  };
+
+  const handleSendGift = async (giftOrId: GiftItem | string, qty = 1) => {
     if (!activeRoom) return;
     if (!currentUser) {
       onRequireAuth();
       return;
     }
-    const targetGiftId = giftIdOverride || selectedGiftId || gifts[0]?.id;
-    const qty = qtyOverride || giftQty;
-    if (!targetGiftId) return;
-    const chosen = gifts.find((g) => g.id === targetGiftId);
-    if (chosen && (currentUser.coinBalance ?? 0) < chosen.coinCost * qty) {
-      onNotify(`Insufficient coins (${chosen.coinCost * qty} needed). Opening recharge...`);
+    const chosen = typeof giftOrId === 'string' ? gifts.find((g) => g.id === giftOrId) : giftOrId;
+    if (!chosen) return;
+
+    const totalCost = chosen.coinCost * qty;
+    if ((currentUser.coinBalance ?? 0) < totalCost) {
+      onNotify(`Insufficient coins (${totalCost.toLocaleString()} needed). Opening recharge...`);
       setGiftOpen(false);
       onOpenWallet();
       return;
     }
+
     setSendingGift(true);
     try {
+      const idempotencyKey = `g_${activeRoom.id}_${chosen.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const res = await api.sendGift({
-        giftId: targetGiftId,
+        giftId: chosen.id,
         recipientId: activeRoom.host.id,
         roomId: activeRoom.id,
         quantity: qty,
+        idempotencyKey,
       });
       onUserUpdated({ coinBalance: res.coinBalance });
-      if (!giftIdOverride) setGiftOpen(false);
+      setRecentGiftIds((prev) => [chosen.id, ...prev.filter((id) => id !== chosen.id)].slice(0, 16));
+
+      // Feed server-confirmed giftEvent immediately for zero-latency sender feedback
+      // (LiveGiftEngine deduplicates by eventId when the WS broadcast arrives milliseconds later)
+      if (res.giftEvent) {
+        if (res.giftEvent.createdAt > lastGiftEventTsRef.current) {
+          lastGiftEventTsRef.current = res.giftEvent.createdAt;
+        }
+        enqueueGiftEvent(res.giftEvent);
+      }
+
+      // Close shop automatically for big cinematic gifts so sender enjoys full-screen stage
+      if (chosen.animationStyle === 'super' || chosen.animationStyle === 'cosmic') {
+        setGiftOpen(false);
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to send gift.');
     } finally {
@@ -939,13 +1199,6 @@ export function LiveView({
     if (remoteVideoRef.current) remoteVideoRef.current.muted = next;
   };
 
-  const filteredGifts = gifts.filter((g) => {
-    if (giftTab === 'interactive') return g.coinCost <= 50;
-    if (giftTab === 'exclusive') return g.coinCost >= 100;
-    return true;
-  });
-
-  const selectedGift = gifts.find((g) => g.id === selectedGiftId) || gifts[0] || null;
   const roseGift = gifts.find((g) => g.name.toLowerCase().includes('rose')) || gifts[0];
 
   // ── FULL-SCREEN TIKTOK-STYLE LIVE ROOM OVERLAY (Matching Reference Screenshot) ──
@@ -955,9 +1208,6 @@ export function LiveView({
     const goalPct = Math.min(100, Math.round((goalProgress / goalTarget) * 100));
     const pkTotal = Math.max(1, activeRoom.pkHostScore + activeRoom.pkOpponentScore);
     const pkHostPct = Math.round((activeRoom.pkHostScore / pkTotal) * 100);
-    const isCinematicGift =
-      activeGiftBanner &&
-      (['rocket', 'crown'].includes(activeGiftBanner.animationType) || activeGiftBanner.totalCost >= 500);
 
     return (
       <div className="fixed inset-0 lg:left-[244px] z-[55] bg-black text-white flex items-center justify-center select-none">
@@ -1188,12 +1438,12 @@ export function LiveView({
                 )}
                 <button
                   type="button"
-                  onClick={() => setGiftSoundOn((v) => !v)}
+                  onClick={handleToggleGiftSound}
                   aria-label="Toggle gift sound effects"
                   className="w-9 h-9 rounded-full bg-black/40 backdrop-blur-md flex items-center justify-center text-xs text-white/90"
-                  title={giftSoundOn ? 'Gift sounds on' : 'Gift sounds muted'}
+                  title={giftSoundMuted ? 'Gift sounds muted' : 'Gift sounds on'}
                 >
-                  {giftSoundOn ? '🔔' : '🔕'}
+                  {giftSoundMuted ? '🔕' : '🔔'}
                 </button>
               </div>
             </div>
@@ -1260,38 +1510,13 @@ export function LiveView({
             </div>
           )}
 
-          {/* CINEMATIC FULL-SCREEN PREMIUM GIFT OVERLAY (Rocket / Lion / Galaxy / Castle / Universe) */}
-          {isCinematicGift && activeGiftBanner && (
-            <div className="pointer-events-none absolute inset-0 z-25 flex flex-col items-center justify-center bg-black/25 animate-gift-pop">
-              <div className="text-8xl drop-shadow-[0_0_35px_rgba(254,44,85,0.85)] animate-bounce">
-                {activeGiftBanner.giftIcon}
-              </div>
-              <div className="mt-3 px-4 py-1.5 rounded-full bg-gradient-to-r from-[#fe2c55] via-amber-500 to-purple-600 text-white text-sm font-extrabold shadow-xl">
-                {activeGiftBanner.senderName} sent {activeGiftBanner.quantity}× {activeGiftBanner.giftName}!
-              </div>
-            </div>
-          )}
-
-          {/* FLOATING GIFT COMBO BANNER (Middle-left — exact reference screenshot look!) */}
-          {activeGiftBanner && (
-            <div className="absolute left-3 bottom-[250px] z-25 animate-gift-pop pointer-events-none">
-              <div className="inline-flex items-center gap-2.5 pl-1.5 pr-4 py-1.5 rounded-full bg-gradient-to-r from-black/75 via-black/55 to-transparent backdrop-blur-md border border-white/15">
-                <Avatar src={activeGiftBanner.senderAvatar} name={activeGiftBanner.senderName} size="sm" />
-                <div className="min-w-0">
-                  <p className="text-[12px] font-bold leading-tight text-white truncate max-w-[125px]">
-                    {activeGiftBanner.senderName}
-                  </p>
-                  <p className="text-[10px] text-white/85 leading-tight">
-                    sent {activeGiftBanner.giftName}
-                  </p>
-                </div>
-                <span className="text-3xl leading-none drop-shadow">{activeGiftBanner.giftIcon}</span>
-                <span className="text-2xl font-black italic text-white drop-shadow-[0_2px_8px_rgba(254,44,85,0.85)]">
-                  x{activeGiftBanner.quantity}
-                </span>
-              </div>
-            </div>
-          )}
+          {/* LIVE GIFT ENGINE: Stacked Translucent Floating Pills + Priority Super/Cosmic Stage */}
+          <LiveGiftEngine
+            incomingEvents={incomingGiftEvents}
+            onEventsConsumed={() => setIncomingGiftEvents([])}
+            reducedEffects={reducedEffects}
+            pillsPositionClassName="left-3 bottom-[232px]"
+          />
 
           {/* LOWER TRANSPARENT COMMENT STREAM & BOTTOM FLOATING TOOLBAR */}
           <div className="absolute inset-x-0 bottom-0 z-20 px-3 pt-2 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] space-y-2.5">
@@ -1486,121 +1711,30 @@ export function LiveView({
             </div>
           </div>
 
-          {/* ── HALF-SCREEN DARK TIKTOK GIFT SHOP SHEET (z-[65]) ── */}
-          {giftOpen && (
-            <div
-              className="absolute inset-0 z-[65] bg-black/55 flex items-end"
-              onClick={() => setGiftOpen(false)}
-            >
-              <div
-                className="w-full rounded-t-3xl bg-[#16171b] text-white pt-3 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] px-4 space-y-3 border-t border-white/10 max-h-[68dvh] flex flex-col"
-                onClick={(e) => e.stopPropagation()}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Avatar src={activeRoom.host.avatarUrl} name={activeRoom.host.displayName} size="xs" />
-                    <span className="text-xs font-semibold text-white/90 truncate">
-                      Send gift to {activeRoom.host.displayName}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setGiftOpen(false)}
-                    className="p-1 text-white/60"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-
-                {/* Quantity Selector Chips */}
-                <div className="flex items-center justify-between gap-2 text-[11px]">
-                  <span className="text-white/60">Quantity:</span>
-                  <div className="flex items-center gap-1.5">
-                    {[1, 5, 10, 99].map((q) => (
-                      <button
-                        key={q}
-                        type="button"
-                        onClick={() => setGiftQty(q)}
-                        className={`px-2.5 py-1 rounded-full font-bold tabular-nums ${
-                          giftQty === q ? 'bg-[#fe2c55] text-white' : 'bg-white/10 text-white/75'
-                        }`}
-                      >
-                        ×{q}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* 4-Column Scrollable Gift Grid */}
-                <div className="grid grid-cols-4 gap-2 overflow-y-auto no-scrollbar py-1">
-                  {filteredGifts.map((g) => {
-                    const active = selectedGift?.id === g.id;
-                    return (
-                      <button
-                        key={g.id}
-                        type="button"
-                        onClick={() => setSelectedGiftId(g.id)}
-                        className={`rounded-xl p-2 flex flex-col items-center justify-between transition-all ${
-                          active
-                            ? 'bg-white/15 ring-1 ring-[#fe2c55]'
-                            : 'bg-white/[0.04] hover:bg-white/10'
-                        }`}
-                      >
-                        <span className="text-3xl leading-none my-1">{g.icon}</span>
-                        <span className="text-[11px] font-semibold truncate w-full text-center">
-                          {g.name}
-                        </span>
-                        <span className="text-[10px] text-amber-300 tabular-nums mt-0.5">
-                          🪙 {g.coinCost}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Bottom Tabs + Coin Balance + Send CTA */}
-                <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/10">
-                  <div className="flex items-center gap-3 text-xs font-bold">
-                    {(['gifts', 'interactive', 'exclusive'] as const).map((t) => (
-                      <button
-                        key={t}
-                        type="button"
-                        onClick={() => setGiftTab(t)}
-                        className={`capitalize ${giftTab === t ? 'text-white' : 'text-white/45'}`}
-                      >
-                        {t}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setGiftOpen(false);
-                        onOpenWallet();
-                      }}
-                      className="h-8 px-2.5 rounded-full bg-white/10 text-[11px] font-bold text-amber-300 inline-flex items-center gap-1 tabular-nums"
-                    >
-                      🪙 {currentUser?.coinBalance ?? 0}
-                      <ChevronRight className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={sendingGift || !selectedGift}
-                      onClick={() => void handleSendGift()}
-                      className="h-8 px-4 rounded-full bg-[#fe2c55] hover:bg-[#e8264d] disabled:opacity-50 text-white text-xs font-bold tabular-nums"
-                    >
-                      {sendingGift
-                        ? '...'
-                        : selectedGift
-                        ? `Send (${selectedGift.coinCost * giftQty})`
-                        : 'Send'}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
+          {/* ── ADVANCED TIKTOK-STYLE LIVE GIFT SHOP SHEET ── */}
+          <LiveGiftShop
+            open={giftOpen}
+            onClose={() => setGiftOpen(false)}
+            gifts={gifts}
+            popularGiftIds={popularGiftIds}
+            favoriteGiftIds={favoriteGiftIds}
+            recentGiftIds={recentGiftIds}
+            coinBalance={currentUser?.coinBalance ?? 0}
+            sending={sendingGift}
+            soundMuted={giftSoundMuted}
+            soundVolume={giftSoundVolume}
+            reducedEffects={reducedEffects}
+            onToggleSoundMuted={handleToggleGiftSound}
+            onChangeSoundVolume={handleChangeGiftVolume}
+            onToggleReducedEffects={handleToggleReducedEffects}
+            onToggleFavorite={(id) => void handleToggleFavoriteGift(id)}
+            onLocalPreview={handleLocalPreviewGift}
+            onSendGift={(gift, qty) => void handleSendGift(gift, qty)}
+            onOpenRecharge={() => {
+              setGiftOpen(false);
+              onOpenWallet();
+            }}
+          />
 
           {/* ── VIEWER LIST & DAILY SUPPORTER RANKINGS SHEET (z-[65]) ── */}
           {viewersPanelOpen && (
